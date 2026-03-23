@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 
-pg_version="${PG_VERSION:-18.0}"
+pg_version="${PG_VERSION:-18.1}"
 pg_url="https://ftp.postgresql.org/pub/source/v$pg_version/postgresql-$pg_version.tar.gz"
 
 echo "--- Configuring PostgreSQL $pg_version ---"

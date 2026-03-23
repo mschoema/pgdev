@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 
-pg_version="${PG_VERSION:-18.0}"
+pg_version="${PG_VERSION:-18.1}"
 
 echo "--- Building PostgreSQL $pg_version ---"
 
