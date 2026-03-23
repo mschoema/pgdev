@@ -438,8 +438,23 @@ cmd_default() {
 		return 1
 	fi
 	local instance_name=$1
-	msg_error "This command is not implemented yet"
-	msg_info "You can manually change the default by changing the destination of the ~/pgdev/pgsql symlink"
+	check_instance_exists "$instance_name"
+
+	local pgsql_symlink="$PGDEV_ROOT/pgsql"
+
+	# Remove existing symlink if present.
+	if [ -L "$pgsql_symlink" ]; then
+		local old_default
+		old_default=$(basename "$(readlink "$pgsql_symlink")")
+		if [ "$old_default" = "$instance_name" ]; then
+			msg_info "Instance '$instance_name' is already the default."
+			return 0
+		fi
+		rm "$pgsql_symlink"
+	fi
+
+	ln -s "instances/$instance_name" "$pgsql_symlink"
+	msg_info "Default instance set to '$instance_name'."
 }
 
 cmd_run_component_script() {
