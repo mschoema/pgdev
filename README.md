@@ -69,6 +69,16 @@ template for core development and a `postgres-postgis` template for
 extension work. The `pgdev new` command uses these templates to
 scaffold a new instance.
 
+The following templates are shipped with the tool:
+
+| Template | Components | Source Method |
+|---|---|---|
+| `base` | PostgreSQL | Release tarball download |
+| `base_meson` | PostgreSQL | Release tarball download (Meson build) |
+| `base_git` | PostgreSQL | Git worktree or clone |
+| `postgis` | PostgreSQL + PostGIS | Release tarball download |
+| `mobilitydb` | PostgreSQL + PostGIS + MobilityDB | Release tarball download |
+
 (TODO) The tool also supports a **blueprint override system**. When you use a
 template, **`pgdev`** will first look for templates in your personal
 `~/pgdev/templates/` directory before falling back to the default
@@ -157,7 +167,9 @@ After updating your shell file, open a new terminal to start using `pgdev`.
   * **`pgdev logs [name]`**: Tails the main log file for the instance.
   * **`pgdev conf [name]`**: Opens postgresql.conf for the instance using the user's default editor.
 
-## Example Workflow
+## Example Workflows
+
+### From a release tarball
 
 1.  **Create your main work instance and set it as the default.**
 
@@ -195,6 +207,49 @@ After updating your shell file, open a new terminal to start using `pgdev`.
     # (Make code changes in ~/pgdev/instances/mobility-dev/src/MobilityDB-...)
     pgdev build mobility-dev mobilitydb
     pgdev restart
+    ```
+
+### From a git repository
+
+The `base_git` template builds PostgreSQL from a git source instead of
+a release tarball. It supports two modes: **worktree** (creates a git
+worktree from a local repository) and **clone** (performs a full clone
+from a remote). The mode is auto-detected based on whether a local
+repository exists at `~/git/postgres`, but can be overridden.
+
+The following environment variables control the behavior:
+
+| Variable | Default | Description |
+|---|---|---|
+| `PG_GIT_REF` | `master` | Branch, tag, or commit to build from |
+| `PG_GIT_MODE` | auto | `worktree` or `clone` (auto-detects based on local repo) |
+| `PG_GIT_REPO` | `~/git/postgres` | Path to local repository (for worktree mode) |
+| `PG_GIT_UPSTREAM` | `git.postgresql.org` | Remote URL (for clone mode) |
+
+In worktree mode, a new branch `pgdev/<instance_name>` is created
+starting from the given ref. If the ref is a branch with a remote
+upstream, the new branch is configured to track the same upstream.
+
+1.  **Create an instance from a stable branch.**
+
+    ```bash
+    PG_GIT_REF=REL_18_STABLE pgdev create pg18-dev base_git
+    ```
+
+    This creates a worktree with branch `pgdev/pg18-dev` tracking
+    `origin/REL_18_STABLE`. You can commit changes and pull updates
+    directly in `~/pgdev/instances/pg18-dev/src/postgresql/`.
+
+2.  **Create an instance from a specific release tag.**
+
+    ```bash
+    PG_GIT_REF=REL_18_1 pgdev create pg18_1 base_git
+    ```
+
+3.  **Force a full clone instead of a worktree.**
+
+    ```bash
+    PG_GIT_MODE=clone PG_GIT_REF=REL_17_STABLE pgdev create pg17 base_git
     ```
 
 ## Advanced Concepts
