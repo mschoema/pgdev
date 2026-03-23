@@ -256,9 +256,51 @@ cmd_create() {
 }
 
 cmd_delete() {
-	msg_error "Command not available yet"
-	msg_info "To fully delete the instance, you can manually run rm -rf ~/pgdev/instances/<name>"
-	msg_info "Do not forget to update the default instance if you just deleted it"
+	if [ $# -ne 1 ]; then
+		msg_error "Usage: pgdev delete <instance_name>"
+		return 1
+	fi
+	local instance_name=$1
+	check_instance_exists "$instance_name"
+	local instance_dir="$INSTANCES_DIR/$instance_name"
+
+	# --- 1. Stop the server if running ---
+	local pg_ctl="$instance_dir/install/bin/pg_ctl"
+	local data_dir="$instance_dir/data"
+	if [ -x "$pg_ctl" ] && "$pg_ctl" -D "$data_dir" status &>/dev/null; then
+		msg_info "Stopping instance '$instance_name'..."
+		"$pg_ctl" -D "$data_dir" stop
+	fi
+
+	# --- 2. Clean up git worktrees ---
+	local src_dir="$instance_dir/src/postgresql"
+	if [ -d "$src_dir" ] && [ -f "$src_dir/.git" ]; then
+		# .git is a file (not a directory) in worktrees, pointing to the main repo
+		local main_repo
+		main_repo=$(git -C "$src_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+		if [ -n "$main_repo" ]; then
+			# Strip the trailing /.git to get the repo root
+			main_repo="${main_repo%/.git}"
+			msg_info "Removing git worktree from $main_repo..."
+			git -C "$main_repo" worktree remove --force "$src_dir"
+		fi
+	fi
+
+	# --- 3. Warn if this is the default instance ---
+	local pgsql_symlink="$PGDEV_ROOT/pgsql"
+	if [ -L "$pgsql_symlink" ]; then
+		local default_name
+		default_name=$(basename "$(readlink "$pgsql_symlink")")
+		if [ "$default_name" = "$instance_name" ]; then
+			msg_info "Removing default instance symlink (was pointing to '$instance_name')."
+			rm "$pgsql_symlink"
+		fi
+	fi
+
+	# --- 4. Remove the instance directory ---
+	msg_info "Removing instance directory: $instance_dir"
+	rm -rf "$instance_dir"
+	msg_info "Instance '$instance_name' deleted."
 }
 
 cmd_ctl() {
