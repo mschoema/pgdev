@@ -272,17 +272,24 @@ cmd_delete() {
 		"$pg_ctl" -D "$data_dir" stop
 	fi
 
-	# --- 2. Clean up git worktrees ---
+	# --- 2. Clean up git worktrees and pgdev branches ---
 	local src_dir="$instance_dir/src/postgresql"
 	if [ -d "$src_dir" ] && [ -f "$src_dir/.git" ]; then
 		# .git is a file (not a directory) in worktrees, pointing to the main repo
 		local main_repo
 		main_repo=$(git -C "$src_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
 		if [ -n "$main_repo" ]; then
-			# Strip the trailing /.git to get the repo root
 			main_repo="${main_repo%/.git}"
+			# Get the branch name before removing the worktree
+			local branch_name
+			branch_name=$(git -C "$src_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
 			msg_info "Removing git worktree from $main_repo..."
 			git -C "$main_repo" worktree remove --force "$src_dir"
+			# Delete the pgdev/* branch if it was created by us
+			if [[ "$branch_name" == pgdev/* ]]; then
+				msg_info "Deleting branch '$branch_name'..."
+				git -C "$main_repo" branch -D "$branch_name"
+			fi
 		fi
 	fi
 
