@@ -1,1 +1,1 @@
-../../blueprints/postgres_meson.build.sh
+../../blueprints/postgres.build.sh

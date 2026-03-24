@@ -36,7 +36,8 @@ makes it easy to find all related files and manage the installation.
 │       ├── install/
 │       ├── data/
 │       ├── postgresql.log
-│       ├── pgdev.conf
+│       ├── pgdev.env       # Build configuration (source method, build type, ...)
+│       ├── pgdev.conf      # Runtime metadata (port, version)
 │       └── ...
 │
 ├── templates/              # User's personal templates
@@ -53,31 +54,51 @@ makes it easy to find all related files and manage the installation.
 
 ````
 
-### Blueprints and Templates
+### Blueprints, Templates, and Environment Files
 
 Instead of a rigid YAML or TOML file, the build process is defined by
 **Blueprints**. A blueprint is a set of simple, executable shell
 scripts for a *single component* (like PostgreSQL or an extension).
 These scripts map to a component's lifecycle:
-* **`.configure.sh`**: Clones the source and runs configuration.
+* **`.configure.sh`**: Gets the source and runs configuration.
 * **`.build.sh`**: Compiles and installs the component.
 * **`.test.sh`**: Runs the component's test suite.
 
-A **Template** is a pre-made collection of blueprints that defines a
-complete instance. For example, you might have a `postgres-only`
-template for core development and a `postgres-postgis` template for
-extension work. The `pgdev new` command uses these templates to
-scaffold a new instance.
+Blueprints read their configuration from environment variables
+(e.g., `PG_BUILD_TYPE`, `PG_SOURCE_METHOD`). This keeps each
+blueprint as a single, unified script that handles multiple build
+scenarios without duplicating files.
+
+A **Template** is a directory containing symlinks to blueprints and a
+**`pgdev.env`** file that provides default values for the environment
+variables. For example, the `base_git` template sets
+`PG_SOURCE_METHOD=worktree` while the `base` template sets
+`PG_SOURCE_METHOD=tarball` — both use the same underlying blueprint.
+
+When `pgdev setup` runs, it sources the instance's `pgdev.env` to set
+defaults, then runs the blueprint scripts. Environment variables passed
+on the command line always take precedence over `pgdev.env` defaults.
+After setup, the resolved configuration is persisted back to
+`pgdev.env`, so subsequent commands (like `pgdev build`) use the same
+settings without requiring the user to re-specify them.
 
 The following templates are shipped with the tool:
 
-| Template | Components | Source Method |
+| Template | Components | Defaults |
 |---|---|---|
-| `base` | PostgreSQL | Release tarball download |
-| `base_meson` | PostgreSQL | Release tarball download (Meson build) |
-| `base_git` | PostgreSQL | Git worktree or clone |
-| `postgis` | PostgreSQL + PostGIS | Release tarball download |
-| `mobilitydb` | PostgreSQL + PostGIS + MobilityDB | Release tarball download |
+| `base` | PostgreSQL | tarball, autotools, release |
+| `base_meson` | PostgreSQL | tarball, meson, release |
+| `base_git` | PostgreSQL | git worktree, autotools, release |
+| `postgis` | PostgreSQL + PostGIS | tarball, meson, release |
+| `mobilitydb` | PostgreSQL + PostGIS + MobilityDB | tarball, autotools, release |
+
+Any template's defaults can be overridden at create time via
+environment variables. For example, to create a debug build from git
+using the meson build system:
+
+```bash
+PG_BUILD_TYPE=debug PG_BUILD_SYSTEM=meson PG_GIT_REF=master pgdev create pg-dev base_git
+```
 
 (TODO) The tool also supports a **blueprint override system**. When you use a
 template, **`pgdev`** will first look for templates in your personal
@@ -211,24 +232,15 @@ After updating your shell file, open a new terminal to start using `pgdev`.
 
 ### From a git repository
 
-The `base_git` template builds PostgreSQL from a git source instead of
-a release tarball. It supports two modes: **worktree** (creates a git
-worktree from a local repository) and **clone** (performs a full clone
-from a remote). The mode is auto-detected based on whether a local
-repository exists at `~/git/postgres`, but can be overridden.
-
-The following environment variables control the behavior:
-
-| Variable | Default | Description |
-|---|---|---|
-| `PG_GIT_REF` | `master` | Branch, tag, or commit to build from |
-| `PG_GIT_MODE` | auto | `worktree` or `clone` (auto-detects based on local repo) |
-| `PG_GIT_REPO` | `~/git/postgres` | Path to local repository (for worktree mode) |
-| `PG_GIT_UPSTREAM` | `git.postgresql.org` | Remote URL (for clone mode) |
+The `base_git` template builds PostgreSQL from a git worktree by
+default. If no local repository exists at `~/git/postgres`, it falls
+back to cloning from the upstream remote.
 
 In worktree mode, a new branch `pgdev/<instance_name>` is created
 starting from the given ref. If the ref is a branch with a remote
 upstream, the new branch is configured to track the same upstream.
+When the instance is deleted with `pgdev delete`, the worktree and
+branch are automatically cleaned up.
 
 1.  **Create an instance from a stable branch.**
 
@@ -240,23 +252,62 @@ upstream, the new branch is configured to track the same upstream.
     `origin/REL_18_STABLE`. You can commit changes and pull updates
     directly in `~/pgdev/instances/pg18-dev/src/postgresql/`.
 
-2.  **Create an instance from a specific release tag.**
+2.  **Create a debug build for development.**
+
+    ```bash
+    PG_GIT_REF=master PG_BUILD_TYPE=debug pgdev create pg-debug base_git
+    ```
+
+3.  **Create an instance from a specific release tag.**
 
     ```bash
     PG_GIT_REF=REL_18_1 pgdev create pg18_1 base_git
     ```
 
-3.  **Force a full clone instead of a worktree.**
+4.  **Force a full clone instead of a worktree.**
 
     ```bash
-    PG_GIT_MODE=clone PG_GIT_REF=REL_17_STABLE pgdev create pg17 base_git
+    PG_SOURCE_METHOD=clone PG_GIT_REF=REL_17_STABLE pgdev create pg17 base_git
     ```
 
 ## Advanced Concepts
 
-  * **`pgdev.conf`**: This file is auto-generated inside each instance after a successful build (e.g., `~/pgdev/instances/pg18/pgdev.conf`). It stores simple runtime metadata, primarily the **port** number and the PostgreSQL **version** string.
+### Environment Variables
 
-  * **`pgdev.manifest`**: This file is used as a communication channel between blueprints during the build process. It allows blueprints to declare runtime requirements. For example, the MobilityDB blueprint can write `requires_preload=postgis-3` to the manifest. The `pgdev create` command will later read this file and automatically configure `shared_preload_libraries` in `postgresql.conf`, making the blueprints self-describing and modular.
+The PostgreSQL blueprint is controlled by the following environment
+variables. These can be set on the command line at create time, or
+edited in an instance's `pgdev.env` file after creation.
+
+| Variable | Default | Description |
+|---|---|---|
+| `PG_SOURCE_METHOD` | `tarball` | `tarball`, `worktree`, or `clone` |
+| `PG_BUILD_SYSTEM` | `autotools` | `autotools` or `meson` |
+| `PG_BUILD_TYPE` | `release` | `release` or `debug` (enables `-O0 -g3`, `--enable-debug`, `--enable-cassert`) |
+| `PG_VERSION` | `18.1` | PostgreSQL version (for tarball source) |
+| `PG_GIT_REF` | `master` | Branch, tag, or commit (for git source) |
+| `PG_GIT_REPO` | `~/git/postgres` | Path to local repository (for worktree source) |
+| `PG_GIT_UPSTREAM` | `git.postgresql.org` | Remote URL (for clone source) |
+
+### Instance Files
+
+  * **`pgdev.env`**: Shell-sourceable file containing the instance's
+    build configuration. Created at scaffold time from the template's
+    defaults, then updated with the resolved values after setup.
+    Variables use the `${VAR:-default}` pattern, so environment
+    variables passed on the command line always take precedence. You can
+    edit this file directly to change an instance's configuration
+    before rebuilding.
+
+  * **`pgdev.conf`**: Auto-generated after a successful build (e.g.,
+    `~/pgdev/instances/pg18/pgdev.conf`). Stores runtime metadata,
+    primarily the **port** number and the PostgreSQL **version** string.
+
+  * **`pgdev.manifest`**: Communication channel between blueprints
+    during the build process. Allows blueprints to declare runtime
+    requirements. For example, the MobilityDB blueprint writes
+    `requires_preload=postgis-3` to the manifest. The `pgdev create`
+    command reads this file and automatically configures
+    `shared_preload_libraries` in `postgresql.conf`.
 
 ## Uninstalling
 

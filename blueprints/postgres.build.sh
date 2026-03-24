@@ -1,12 +1,18 @@
 #!/bin/bash
 set -e
 
-pg_version="${PG_VERSION:-18.1}"
+echo "--- Building PostgreSQL (${PG_BUILD_SYSTEM:-autotools}) ---"
 
-echo "--- Building PostgreSQL $pg_version ---"
+cd "$PGDEV_SRC_DIR/postgresql"
 
-cd "$PGDEV_SRC_DIR/postgresql-$pg_version"
-
-# Build and install PostgreSQL and its bundled extensions
-make -j$(nproc) world-bin
-make install-world-bin
+case "${PG_BUILD_SYSTEM:-autotools}" in
+	autotools)
+		make -j$(nproc) world-bin
+		make install-world-bin
+		;;
+	meson)
+		cd build
+		ninja -j$(nproc)
+		ninja install
+		;;
+esac

@@ -1,1 +1,1 @@
-../../blueprints/postgres_git.configure.sh
+../../blueprints/postgres.configure.sh

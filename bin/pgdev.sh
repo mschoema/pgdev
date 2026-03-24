@@ -104,6 +104,21 @@ find_available_port() {
 	done
 }
 
+# Writes the resolved environment variables to an instance's pgdev.env file.
+# Uses the ${VAR:-default} pattern so that user env vars always take precedence.
+_write_env_file() {
+	local env_file=$1
+	cat > "$env_file" <<-EOF
+	PG_SOURCE_METHOD="\${PG_SOURCE_METHOD:-${PG_SOURCE_METHOD:-tarball}}"
+	PG_BUILD_SYSTEM="\${PG_BUILD_SYSTEM:-${PG_BUILD_SYSTEM:-autotools}}"
+	PG_BUILD_TYPE="\${PG_BUILD_TYPE:-${PG_BUILD_TYPE:-release}}"
+	PG_VERSION="\${PG_VERSION:-${PG_VERSION:-18.1}}"
+	PG_GIT_REF="\${PG_GIT_REF:-${PG_GIT_REF:-master}}"
+	PG_GIT_REPO="\${PG_GIT_REPO:-${PG_GIT_REPO:-\$HOME/git/postgres}}"
+	PG_GIT_UPSTREAM="\${PG_GIT_UPSTREAM:-${PG_GIT_UPSTREAM:-https://git.postgresql.org/git/postgresql.git}}"
+	EOF
+}
+
 # --- Command Functions ---
 # Each subcommand has its own dedicated function.
 
@@ -156,6 +171,18 @@ cmd_setup() {
 	export PGDEV_INSTALL_DIR="$instance_dir/install"
 	export PGDEV_SRC_DIR="$instance_dir/src"
 	mkdir -p "$PGDEV_SRC_DIR"
+
+	# Source the instance's environment file (env vars from the user take precedence).
+	# set -a ensures sourced variables are exported to child blueprint processes.
+	local env_file="$instance_dir/pgdev.env"
+	if [ -f "$env_file" ]; then
+		set -a
+		source "$env_file"
+		set +a
+	fi
+
+	# Persist the resolved configuration for future builds.
+	_write_env_file "$env_file"
 
 	# Find and run the blueprint scripts in numerical order.
 	# Using find is more robust than parsing ls.
@@ -479,6 +506,14 @@ cmd_run_component_script() {
 	export PGDEV_INSTALL_DIR="$instance_dir/install"
 	export PGDEV_SRC_DIR="$instance_dir/src"
 	mkdir -p "$PGDEV_SRC_DIR"
+
+	# Source the instance's environment file.
+	local env_file="$instance_dir/pgdev.env"
+	if [ -f "$env_file" ]; then
+		set -a
+		source "$env_file"
+		set +a
+	fi
 
 	if [ ! -f "$instance_dir/$component_script" ]; then
 		msg_error "Script '$component_script' not found for instance '$instance_name'."
