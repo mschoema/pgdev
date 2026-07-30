@@ -65,16 +65,56 @@ esac
 # --- 2. Configure ---
 cd "$src_dir"
 
+# Readline support (command-line editing/history in psql) is unconditional --
+# it's purely a psql UX nicety, not a functional change to Postgres itself.
+# On macOS, Homebrew's readline is keg-only (not on the default compiler
+# search path), so point CPPFLAGS/LDFLAGS at it explicitly.
+if [ "$(uname)" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+	readline_prefix=$(brew --prefix readline 2>/dev/null || true)
+	if [ -n "$readline_prefix" ]; then
+		export CPPFLAGS="-I$readline_prefix/include ${CPPFLAGS:-}"
+		export LDFLAGS="-L$readline_prefix/lib ${LDFLAGS:-}"
+	fi
+fi
+
+# OpenSSL support (needed for SSL and for data-encryption/TDE work). Off by
+# default so existing instances are unaffected; opt in with PG_WITH_OPENSSL=yes.
+# On macOS, Homebrew's openssl is keg-only (not on the default compiler search
+# path), so point CPPFLAGS/LDFLAGS/PKG_CONFIG_PATH at it explicitly.
+autotools_ssl_opts=""
+meson_ssl_opts=""
+if [ "${PG_WITH_OPENSSL:-no}" = "yes" ]; then
+	autotools_ssl_opts="--with-openssl"
+	meson_ssl_opts="-Dssl=openssl"
+	if [ "$(uname)" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+		openssl_prefix=$(brew --prefix openssl 2>/dev/null || true)
+		if [ -n "$openssl_prefix" ]; then
+			export CPPFLAGS="-I$openssl_prefix/include ${CPPFLAGS:-}"
+			export LDFLAGS="-L$openssl_prefix/lib ${LDFLAGS:-}"
+			export PKG_CONFIG_PATH="$openssl_prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+		fi
+	fi
+fi
+
+# TAP tests (Perl-based, `make check`/`prove` in most src/test and src/bin
+# subdirectories) require --enable-tap-tests at configure time; off by
+# default since it adds a Perl/IPC::Run dependency. Opt in with
+# PG_ENABLE_TAP_TESTS=yes.
+autotools_tap_opts=""
+if [ "${PG_ENABLE_TAP_TESTS:-no}" = "yes" ]; then
+	autotools_tap_opts="--enable-tap-tests"
+fi
+
 case "${PG_BUILD_SYSTEM:-autotools}" in
 	autotools)
 		case "${PG_BUILD_TYPE:-release}" in
 			debug)
 				export CFLAGS="-O0 -g3 -pipe -march=native"
-				./configure --prefix="$PGDEV_INSTALL_DIR" --with-lz4 --enable-debug --enable-cassert
+				./configure --prefix="$PGDEV_INSTALL_DIR" --with-lz4 $autotools_ssl_opts $autotools_tap_opts --enable-debug --enable-cassert
 				;;
 			*)
 				export CFLAGS="-O2 -g -pipe -march=native"
-				./configure --prefix="$PGDEV_INSTALL_DIR" --with-lz4
+				./configure --prefix="$PGDEV_INSTALL_DIR" --with-lz4 $autotools_ssl_opts $autotools_tap_opts
 				;;
 		esac
 		;;
@@ -82,10 +122,10 @@ case "${PG_BUILD_SYSTEM:-autotools}" in
 	meson)
 		case "${PG_BUILD_TYPE:-release}" in
 			debug)
-				meson setup build --prefix="$PGDEV_INSTALL_DIR" -Dbuildtype=debug -Dcassert=true
+				meson setup build --prefix="$PGDEV_INSTALL_DIR" -Dbuildtype=debug -Dcassert=true $meson_ssl_opts
 				;;
 			*)
-				meson setup build --prefix="$PGDEV_INSTALL_DIR" -Dbuildtype=release
+				meson setup build --prefix="$PGDEV_INSTALL_DIR" -Dbuildtype=release $meson_ssl_opts
 				;;
 		esac
 		;;

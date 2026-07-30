@@ -116,6 +116,8 @@ _write_env_file() {
 	PG_GIT_REF="\${PG_GIT_REF:-${PG_GIT_REF:-master}}"
 	PG_GIT_REPO="\${PG_GIT_REPO:-${PG_GIT_REPO:-\$HOME/git/postgres}}"
 	PG_GIT_UPSTREAM="\${PG_GIT_UPSTREAM:-${PG_GIT_UPSTREAM:-https://git.postgresql.org/git/postgresql.git}}"
+	PG_WITH_OPENSSL="\${PG_WITH_OPENSSL:-${PG_WITH_OPENSSL:-no}}"
+	PG_ENABLE_TAP_TESTS="\${PG_ENABLE_TAP_TESTS:-${PG_ENABLE_TAP_TESTS:-no}}"
 	EOF
 }
 
@@ -214,11 +216,20 @@ cmd_setup() {
 }
 
 cmd_init() {
-	if [ $# -ne 1 ]; then
-		msg_error "Usage: pgdev init <instance_name>"
+	if [ $# -lt 1 ]; then
+		msg_error "Usage: pgdev init <instance_name> [-- <extra initdb args>]"
 		return 1
 	fi
 	local instance_name=$1
+	shift
+	# Anything left over (after an optional literal '--') is passed straight
+	# through to initdb. Useful for flags this tool doesn't model directly,
+	# e.g. authenticated TDE: pgdev init myinst -- --data-encryption=256
+	# --data-encryption-method=gcm-siv --no-key-wrap
+	if [ "${1-}" = "--" ]; then
+		shift
+	fi
+	local -a extra_initdb_args=("$@")
 	check_instance_exists "$instance_name"
 	local instance_dir="$INSTANCES_DIR/$instance_name"
 	local install_dir="$instance_dir/install"
@@ -226,7 +237,7 @@ cmd_init() {
 
 	# --- 1. Initialize the Database Cluster ---
 	msg_info "Initializing database cluster..."
-	"$install_dir/bin/initdb" -D "$data_dir" --no-locale -E UTF8
+	"$install_dir/bin/initdb" -D "$data_dir" --no-locale -E UTF8 "${extra_initdb_args[@]}"
 
 	# --- 2. Perform Runtime Configuration ---
 	msg_info "Performing runtime configuration..."
@@ -259,21 +270,28 @@ cmd_init() {
 
 cmd_create() {
 	# --- Argument Parsing ---
-	if [ $# -ne 2 ]; then
-		msg_error "Usage: pgdev create <instance_name> <template_name>"
+	if [ $# -lt 2 ]; then
+		msg_error "Usage: pgdev create <instance_name> <template_name> [-- <extra initdb args>]"
 		return 1
 	fi
 	local instance_name=$1
-	# The remaining arguments are passed directly to cmd_new.
+	local template_name=$2
+	shift 2
+	# Anything left over (after an optional literal '--') is forwarded to
+	# cmd_init, which passes it straight through to initdb.
+	if [ "${1-}" = "--" ]; then
+		shift
+	fi
+	local -a extra_initdb_args=("$@")
 
 	# --- 1. Scaffold the Instance ---
-	cmd_new "$@"
+	cmd_new "$instance_name" "$template_name"
 
 	# --- 2. Build the Instance ---
 	cmd_setup "$instance_name"
 
 	# --- 2. Initialize the Cluster ---
-	cmd_init "$instance_name"
+	cmd_init "$instance_name" -- "${extra_initdb_args[@]}"
 
 	# --- 3. Start the Server ---
 	cmd_ctl start "$instance_name"
@@ -537,10 +555,10 @@ cmd_help() {
     # a left-aligned column of 46 characters for the command, followed by the description.
 
 	echo "Instance Creation & Setup:"
-	printf "  %-46s %s\n" "create <name> <template_name>" "All-in-one: scaffolds, builds, and starts an instance."
+	printf "  %-46s %s\n" "create <name> <template_name> [-- initdb args]" "All-in-one: scaffolds, builds, and starts an instance."
 	printf "  %-46s %s\n" "new <name> <template_name>" "Scaffolds a new instance directory from a template."
 	printf "  %-46s %s\n" "setup <name>" "Runs configure and build for a scaffolded instance."
-	printf "  %-46s %s\n" "init <name>" "Initializes and configures the cluster for a new instance."
+	printf "  %-46s %s\n" "init <name> [-- initdb args]" "Initializes and configures the cluster for a new instance."
 	printf "  %-46s %s\n" "delete <name>" "Stops and completely removes an instance."
 	echo ""
 
