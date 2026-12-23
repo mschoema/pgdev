@@ -1,1 +1,0 @@
-../../blueprints/pointcloud.test.sh

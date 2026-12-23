@@ -268,6 +268,14 @@ blueprint_variables() {
 		grep -vxE 'PGDEV_.*|PG(DATA|PORT|HOST|USER|DATABASE|OPTIONS)|(C|CPP|CXX|LD)FLAGS|PKG_CONFIG_PATH|PATH|HOME|USER|CC|CXX|TMPDIR|MAKEFLAGS|CCACHE_.*' || true
 }
 
+# Lists the settings that the scripts of an instance take.
+instance_settings() {
+	local file
+	instance_scripts "$1" | while IFS= read -r file; do
+		blueprint_variables "$file"
+	done | sort -u
+}
+
 # Lists the variables that pgdev.env sets.
 env_file_variables() {
 	sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' "$1" 2> /dev/null || true
@@ -313,7 +321,7 @@ load_build_settings() {
 			printf '%s\n' "$line"
 		fi
 	done < "$env_file" > "$new_file"
-	for name in $(blueprint_variables "$instance_dir"/*.configure.sh "$instance_dir"/*.build.sh); do
+	for name in $(instance_settings "$(basename "$instance_dir")"); do
 		if [[ "$known" != *" $name "* ]] && [ -n "${!name+set}" ]; then
 			env_file_line "$name" "${!name}" >> "$new_file"
 			export "${name?}"
@@ -331,35 +339,86 @@ load_build_settings() {
 }
 
 # --- Components ---
-# A component is a set of scripts, such as 03_mobilitydb.configure.sh and
-# 03_mobilitydb.build.sh. Its name is 'mobilitydb'; the prefix gives the order.
+# pgdev.components in an instance lists its components, in the order in which
+# they are built. The scripts of a component, <name>.configure.sh, <name>.build.sh
+# and <name>.test.sh, are shared by all instances. A file with that name in the
+# instance goes before the shared one. There it can have a number in front, as
+# 03_mobilitydb.build.sh: without a list, that gives the components and the order.
+STEPS="configure build test"
 
-# Lists the components of an instance in their order, with the prefix.
-list_components() {
+# Prints the script of a component that is in the instance itself, if any.
+# Usage: own_script <instance> <component> <step>
+own_script() {
 	local file
-	for file in "$INSTANCES_DIR/$1"/*.configure.sh "$INSTANCES_DIR/$1"/*.build.sh; do
-		if [ -f "$file" ]; then
-			basename "$file" | sed -E 's/\.(configure|build)\.sh$//'
-		fi
-	done | LC_ALL=C sort -u
-}
-
-component_name() {
-	printf '%s\n' "$1" | sed -E 's/^[0-9]+[a-z]?_//'
-}
-
-# Finds a component by its name, also with its prefix or as a file name.
-find_component() {
-	local wanted component
-	wanted=$(printf '%s\n' "$2" | sed -E 's/\.(configure|build|test)\.sh$//')
-	for component in $(list_components "$1"); do
-		if [ "$component" = "$wanted" ] || [ "$(component_name "$component")" = "$wanted" ]; then
-			echo "$component"
+	for file in "$INSTANCES_DIR/$1"/*"$2.$3.sh"; do
+		if [ -f "$file" ] && [[ "${file##*/}" =~ ^([0-9]+[a-z]?_)?"$2"\."$3"\.sh$ ]]; then
+			echo "$file"
 			return 0
 		fi
 	done
-	msg_error "Instance '$1' has no component '$2'. It has: $(list_components "$1" | sed -E 's/^[0-9]+[a-z]?_//' | tr '\n' ' ')"
+}
+
+# Prints the script that the instances share, if any. Those of the user go
+# before those of the tool. Usage: shared_script <component> <step>
+shared_script() {
+	local dir
+	for dir in "$PGDEV_ROOT/blueprints" "$CORE_DIR/blueprints"; do
+		if [ -f "$dir/$1.$2.sh" ]; then
+			echo "$dir/$1.$2.sh"
+			return 0
+		fi
+	done
+}
+
+# Prints the script that a step of a component runs, or nothing if it has none.
+component_script() {
+	local file
+	file=$(own_script "$1" "$2" "$3")
+	echo "${file:-$(shared_script "$2" "$3")}"
+}
+
+# Lists the components of an instance in their order: those of pgdev.components,
+# then those that only have scripts in the instance.
+list_components() {
+	local dir="$INSTANCES_DIR/$1" file
+	{
+		sed -E 's/#.*//; s/[[:space:]]//g; /^$/d' "$dir/pgdev.components" 2> /dev/null || true
+		for file in "$dir"/*.configure.sh "$dir"/*.build.sh; do
+			if [ -f "$file" ]; then echo "${file##*/}"; fi
+		done | LC_ALL=C sort | sed -E 's/\.(configure|build)\.sh$//; s/^[0-9]+[a-z]?_//'
+	} | awk '!seen[$0]++'
+}
+
+# Finds a component by its name, or by the name of a script of it.
+find_component() {
+	local wanted
+	wanted=$(printf '%s\n' "$2" | sed -E 's/\.(configure|build|test|clean)\.sh$//; s/^[0-9]+[a-z]?_//')
+	if [ -n "$wanted" ] && grep -qxF -e "$wanted" <<< "$(list_components "$1")"; then
+		echo "$wanted"
+		return 0
+	fi
+	msg_error "Instance '$1' has no component '$2'. It has: $(list_components "$1" | paste -sd ' ' -)"
 	return 1
+}
+
+# Ends the command if a component is in the list but has no scripts.
+check_components() {
+	local name
+	for name in $(list_components "$1"); do
+		if [ -z "$(component_script "$1" "$name" configure)$(component_script "$1" "$name" build)" ]; then
+			die "There are no scripts for '$name', which $INSTANCES_DIR/$1/pgdev.components lists."
+		fi
+	done
+}
+
+# Lists the configure and build scripts that an instance uses.
+instance_scripts() {
+	local name step
+	for name in $(list_components "$1"); do
+		for step in configure build; do
+			component_script "$1" "$name" "$step"
+		done
+	done | sed '/^$/d'
 }
 
 # What pgdev knows of a component is in state/<component>, as key=value lines:
@@ -412,7 +471,8 @@ source_changes() {
 
 # Prints the settings that the configure script of a component uses.
 component_settings() {
-	local script="$INSTANCES_DIR/$1/$2.configure.sh" name
+	local script name
+	script=$(component_script "$1" "$2" configure)
 	for name in $(blueprint_variables "$script") $(env_file_variables "$INSTANCES_DIR/$1/pgdev.env"); do
 		if grep -qw -- "$name" "$script" 2> /dev/null; then
 			echo "setting.$name=${!name-}"
@@ -422,19 +482,22 @@ component_settings() {
 
 # Says why a component must be configured before it is built, or prints nothing.
 why_configure() {
-	local instance_name=$1 component=$2 name variable
-	[ -f "$INSTANCES_DIR/$1/$2.configure.sh" ] || return 0
-	name=$(component_name "$component")
-	if [ -n "$(get_state "$instance_name" "$name" configure)" ]; then
+	local instance_name=$1 name=$2 variable script checksum
+	script=$(component_script "$1" "$2" configure)
+	[ -n "$script" ] || return 0
+	if [ -n "$(get_state "$1" "$name" configure)" ]; then
 		echo "not configured in this instance yet"
-	elif [ -n "$(get_state "$instance_name" "$name" configured_at)" ]; then
-		if [ "$(grep '^setting\.' "$INSTANCES_DIR/$1/state/$name" || true)" != "$(component_settings "$1" "$2")" ]; then
+	elif [ -n "$(get_state "$1" "$name" configured_at)" ]; then
+		checksum=$(get_state "$1" "$name" script)
+		if [ "$(grep '^setting\.' "$INSTANCES_DIR/$1/state/$name" || true)" != "$(component_settings "$1" "$name")" ]; then
 			echo "settings changed since it was configured"
+		elif [ -n "$checksum" ] && [ "$checksum" != "$(cksum < "$script")" ]; then
+			echo "its script changed since it was configured"
 		fi
 	else
 		# Configured before pgdev kept a state: only what changes now is known
 		for variable in $CHANGED_VARIABLES; do
-			if grep -qw -- "$variable" "$INSTANCES_DIR/$1/$2.configure.sh"; then
+			if grep -qw -- "$variable" "$script"; then
 				echo "$variable changed"
 				return 0
 			fi
@@ -468,6 +531,7 @@ prepare_build() {
 	export PGDEV_INSTALL_DIR="$instance_dir/install"
 	export PGDEV_SRC_DIR="$instance_dir/src"
 	export PGDEV_LIB="$CORE_DIR/lib/blueprint.sh"
+	check_components "$1"
 	mkdir -p "$PGDEV_SRC_DIR" "$instance_dir/logs"
 	load_build_settings "$instance_dir" "${2-}"
 
@@ -535,22 +599,23 @@ show_errors() {
 
 # Configures a component, and keeps the settings and the source it used.
 configure_component() {
-	local instance_name=$1 component=$2 name before after line
+	local instance_name=$1 name=$2 script before after
 	local instance_dir="$INSTANCES_DIR/$1"
-	name=$(component_name "$component")
-	[ -f "$instance_dir/$component.configure.sh" ] || return 0
+	script=$(component_script "$1" "$2" configure)
+	[ -n "$script" ] || return 0
 	before=$(component_source "$instance_name" "$name")
 
 	export PGDEV_REPORT="$instance_dir/logs/$name.report"
 	: > "$PGDEV_REPORT"
-	run_logged "Configuring $name" "$instance_dir/logs/$name.configure.log" "$instance_dir/$component.configure.sh" || return 1
+	run_logged "Configuring $name" "$instance_dir/logs/$name.configure.log" "$script" || return 1
 
 	local built
 	built=$(grep '^built_' "$instance_dir/state/$name" 2> /dev/null || true)
 	mkdir -p "$instance_dir/state"
 	{
 		grep '^source=' "$PGDEV_REPORT" | tail -n 1 || true
-		component_settings "$instance_name" "$component"
+		component_settings "$instance_name" "$name"
+		echo "script=$(cksum < "$script")"
 		echo "configured_at=$(date '+%Y-%m-%d %H:%M:%S')"
 		[ -z "$built" ] || echo "$built"
 	} > "$instance_dir/state/$name"
@@ -563,21 +628,21 @@ configure_component() {
 
 # Builds and installs a component, and keeps which code it was.
 build_component() {
-	local instance_name=$1 component=$2 name why dir commit changes
+	local instance_name=$1 name=$2 why script dir commit changes
 	local instance_dir="$INSTANCES_DIR/$1"
-	name=$(component_name "$component")
-	why=$(why_configure "$instance_name" "$component")
+	why=$(why_configure "$instance_name" "$name")
 	if [ -n "$why" ]; then
 		msg_info "$name: $why, so it is configured first."
-		configure_component "$instance_name" "$component" || return 1
+		configure_component "$instance_name" "$name" || return 1
 	fi
-	[ -f "$instance_dir/$component.build.sh" ] || return 0
+	script=$(component_script "$instance_name" "$name" build)
+	[ -n "$script" ] || return 0
 
 	# The code as it is now, since it may change while it is compiled
 	dir=$(component_source "$instance_name" "$name")
 	commit=$(source_commit "$dir")
 	changes=$(source_changes "$dir")
-	run_logged "Building $name" "$instance_dir/logs/$name.build.log" "$instance_dir/$component.build.sh" || return 1
+	run_logged "Building $name" "$instance_dir/logs/$name.build.log" "$script" || return 1
 	set_state "$instance_name" "$name" built_at "$(date '+%Y-%m-%d %H:%M:%S')"
 	set_state "$instance_name" "$name" built_commit "$commit"
 	set_state "$instance_name" "$name" built_changes "$changes"
@@ -639,7 +704,7 @@ cmd_setup() {
 	done
 	check_instance_exists "$instance_name"
 	components=$(list_components "$instance_name")
-	[ -n "$components" ] || die "Instance '$instance_name' has no component: no .configure.sh or .build.sh script."
+	[ -n "$components" ] || die "Instance '$instance_name' has no component. List them in $INSTANCES_DIR/$instance_name/pgdev.components."
 
 	lock_instance "$instance_name"
 	prepare_build "$instance_name"
@@ -1188,7 +1253,7 @@ cmd_info() {
 		fi
 		echo "Version      ${version:-none} (assertions: $assertions, LLVM: $llvm, OpenSSL: $openssl)"
 		echo "Directory    $instance_dir ($size MB)"
-		echo "             with: $(cd "$instance_dir" && ls -d install/bin data server.conf postgresql.log pgdev.env logs test-runs 2> /dev/null | tr '\n' ' ')"
+		echo "             with: $(cd "$instance_dir" && ls -d install/bin data server.conf postgresql.log pgdev.env pgdev.components logs test-runs 2> /dev/null | tr '\n' ' ')"
 		echo "Settings     (pgdev.env)"
 	fi
 
@@ -1209,11 +1274,14 @@ cmd_info() {
 	done <<< "$values"
 
 	# The components: which code is installed, and is it that of the source now
-	local component dir branch commit built_at built_commit built_changes up_to_date
+	local dir branch commit built_at built_commit built_changes up_to_date step own
 	[ "$json" = yes ] && printf '\n  },\n  "components": [' || echo "Components"
 	separator=""
-	for component in $(list_components "$instance_name"); do
-		name=$(component_name "$component")
+	for name in $(list_components "$instance_name"); do
+		own=""
+		for step in $STEPS; do
+			[ -z "$(own_script "$instance_name" "$name" "$step")" ] || own="$own $step"
+		done
 		dir=$(component_source "$instance_name" "$name")
 		commit=$(source_commit "$dir")
 		branch=""
@@ -1225,6 +1293,7 @@ cmd_info() {
 		if [ "$json" = yes ]; then
 			printf '%s\n    {"name": "%s", "source": %s, "branch": %s, "commit": %s,\n' \
 				"$separator" "$name" "$(json_string "$dir")" "$(json_string "$branch")" "$(json_string "$commit")"
+			printf '     "own_scripts": [%s],\n' "$(sed 's/^ //; s/ /", "/g; s/..*/"&"/' <<< "$own")"
 			printf '     "built_at": %s, "built_commit": %s, "built_with_changes": %s, "up_to_date": %s}' \
 				"$(json_string "$built_at")" "$(json_string "$built_commit")" \
 				"$([ -n "$built_changes" ] && echo true || echo false)" "$(sed "$true_yes" <<< "$up_to_date")"
@@ -1232,6 +1301,7 @@ cmd_info() {
 			continue
 		fi
 		printf '  %-12s %s\n' "$name" "${dir:-(source not known)}${branch:+ [$branch]}${commit:+ ${commit:0:10}}"
+		[ -z "$own" ] || printf '  %-12s own scripts:%s\n' "" "$own"
 		if [ -n "$built_at" ]; then
 			printf '  %-12s built %s%s%s\n' "" "$built_at" "${built_commit:+ from ${built_commit:0:10}}" "${built_changes:+ with uncommitted changes}"
 			[ "$up_to_date" != no ] || printf '  %-12s NOT UP TO DATE: the source has changed since then\n' ""
@@ -1280,7 +1350,7 @@ cmd_clone() {
 	# shellcheck disable=SC2064
 	trap "rm -rf '$new_dir'" EXIT
 	local file dir name line
-	for file in "$source_dir"/*.sh "$source_dir"/pgdev.env "$source_dir"/pgdev.manifest "$source_dir"/server.conf; do
+	for file in "$source_dir"/*.sh "$source_dir"/pgdev.components "$source_dir"/pgdev.env "$source_dir"/pgdev.manifest "$source_dir"/server.conf; do
 		[ ! -f "$file" ] || copy_tree "$file" "$new_dir/"
 	done
 	# install, and any other prefix that a component installed something in
@@ -1301,7 +1371,6 @@ cmd_clone() {
 	# --- 2. What was built, for 'pgdev info'. The build trees are not copied, so
 	# a component is configured when it is built the next time. ---
 	for name in $(list_components "$source"); do
-		name=$(component_name "$name")
 		set_state "$new" "$name" configure needed
 		set_state "$new" "$name" source "$(component_source "$source" "$name")"
 		for line in built_at built_commit built_changes; do
@@ -1396,6 +1465,78 @@ cmd_components() {
 	fi
 }
 
+# Shows which scripts an instance uses, or changes whether it has its own.
+cmd_scripts() {
+	local instance_name="" name="" step="" change="" arg
+	for arg in "$@"; do
+		case "$arg" in
+			--own|--shared) change=${arg#--} ;;
+			-*) die "$(command_usage scripts)" ;;
+			*)
+				if [ -z "$instance_name" ]; then
+					instance_name=$arg
+				elif [ -z "$name" ]; then
+					check_instance_exists "$instance_name"
+					name=$(find_component "$instance_name" "$arg")
+				elif [ -z "$step" ] && [[ " $STEPS " == *" $arg "* ]]; then
+					step=$arg
+				else
+					die "$(command_usage scripts)"
+				fi
+				;;
+		esac
+	done
+	[ -n "$instance_name" ] || die "$(command_usage scripts)"
+	check_instance_exists "$instance_name"
+
+	local names=${name:-$(list_components "$instance_name")} steps=${step:-$STEPS} own shared kind
+	if [ "$change" = own ]; then
+		# Only what is changed should be a copy, as it does not get updates
+		[ -n "$step" ] || die "Say which script the instance gets a copy of: pgdev scripts $instance_name <component> <$(tr ' ' '|' <<< "$STEPS")> --own"
+		own=$(own_script "$instance_name" "$name" "$step")
+		shared=$(shared_script "$name" "$step")
+		[ -z "$own" ] || die "'$instance_name' has its own already: $own"
+		[ -n "$shared" ] || die "There is no shared $step script for '$name'."
+		cp "$shared" "$INSTANCES_DIR/$instance_name/$name.$step.sh"
+		msg_info "Only '$instance_name' uses this one, change it as you like: $INSTANCES_DIR/$instance_name/$name.$step.sh"
+		return 0
+	fi
+	if [ "$change" = shared ] && [ ! -f "$INSTANCES_DIR/$instance_name/pgdev.components" ]; then
+		# The numbers in the names of the scripts gave the order until now
+		list_components "$instance_name" > "$INSTANCES_DIR/$instance_name/pgdev.components"
+	fi
+
+	for name in $names; do
+		for step in $steps; do
+			own=$(own_script "$instance_name" "$name" "$step")
+			shared=$(shared_script "$name" "$step")
+			if [ "$change" = shared ] && [ -n "$own" ]; then
+				if [ -z "$shared" ]; then
+					msg_info "Kept, as there is no shared one: $own"
+				elif cmp -s "$own" "$shared"; then
+					rm "$own"
+					msg_info "$name $step: shared now. The own script was the same."
+				else
+					local old="$own.old" number=1
+					while [ -e "$old" ]; do
+						number=$((number + 1))
+						old="$own.old$number"
+					done
+					mv "$own" "$old"
+					msg_info "$name $step: shared now. The own script is kept as $old."
+				fi
+			elif [ -z "$change" ] && [ -n "$own$shared" ]; then
+				kind=shared
+				if [ -n "$own" ]; then
+					kind=own
+					if [ -n "$shared" ] && cmp -s "$own" "$shared"; then kind="own (the same as the shared one)"; fi
+				fi
+				printf '%-12s %-10s %s  %s\n' "$name" "$step" "${own:-$shared}" "$kind"
+			fi
+		done
+	done
+}
+
 # Runs the tests of a component. Everything they write goes in a directory of
 # its own, test-runs/<run>.
 cmd_test() {
@@ -1429,12 +1570,9 @@ cmd_test() {
 	done
 	[ -n "$component" ] || die "$(command_usage test)"
 
-	# An instance made before there was a test script uses that of pgdev
-	local instance_dir="$INSTANCES_DIR/$instance_name" name
-	name=$(component_name "$component")
-	script="$instance_dir/$component.test.sh"
-	[ -f "$script" ] || script="$CORE_DIR/blueprints/$name.test.sh"
-	[ -f "$script" ] || die "There are no tests for '$name': no $instance_dir/$component.test.sh."
+	local instance_dir="$INSTANCES_DIR/$instance_name" name=$component
+	script=$(component_script "$instance_name" "$name" test)
+	[ -n "$script" ] || die "There are no tests for '$name': no script $name.test.sh."
 	mkdir -p "$instance_dir/test-runs"
 	if [ -n "$run" ]; then
 		mkdir "$instance_dir/test-runs/$run" 2> /dev/null || die "There is a test run '$run' already: $instance_dir/test-runs/$run"
@@ -1488,6 +1626,7 @@ command_table() {
 	Shell|default <name>|Makes an instance the one that new shells activate.
 	Build|configure <name> [component...] [options]|Gets the source of components and configures them. All without a component.
 	Build|build <name> [component...] [options]|Compiles and installs components. Configures them first if a setting changed.
+	Build|scripts <name> [component [step]] [--own/--shared]|Shows which scripts are used. --own copies one to the instance, to change it there.
 	Build|test <name> <component> [--name run] [options] [-- args]|Runs the tests of a component. The results go in test-runs/<run>.
 	EOF
 }
@@ -1572,7 +1711,7 @@ main() {
 		configure|build)
 			cmd_components "$command" "$@"
 			;;
-		test|psql|exec|env|logs|conf)
+		test|scripts|psql|exec|env|logs|conf)
 			"cmd_$command" "$@"
 			;;
 

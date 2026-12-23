@@ -1,1 +1,0 @@
-../../blueprints/mest.configure.sh

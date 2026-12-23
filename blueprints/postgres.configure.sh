@@ -22,7 +22,7 @@ case "${PG_SOURCE_METHOD:-tarball}" in
 		version="${PG_VERSION:-18}"
 		# The newest release when it is new; later, the one that is there
 		if [[ "$version" =~ ^[0-9]+$ ]]; then
-			present=$(cat "$notes_dir/postgresql" 2> /dev/null || true)
+			present=$(tree_version "$src_dir")
 			if [ -d "$src_dir" ] && [ "${present%%.*}" = "$version" ]; then
 				version=$present
 			else

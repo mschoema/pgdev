@@ -1,1 +1,0 @@
-../../blueprints/mobilitydb.build.sh

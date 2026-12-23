@@ -83,11 +83,20 @@ pgdev delete try-x
 After an edit in the worktree only the `build` and `test` lines are needed. To test on several
 versions, do the same with a clone of an instance of each, at the same time, with `--cpus`.
 
-## Adding a component
+## Changing how something is built
 
-A component is a set of scripts in the instance or in a template:
-`NN_<name>.configure.sh`, `NN_<name>.build.sh`, `NN_<name>.test.sh`. They run in the order of
-the number. Look at `~/pgdev/.core/blueprints/` for examples and at
-`~/pgdev/.core/lib/blueprint.sh` for the functions. Read every setting as
-`${NAME:-default}`: that is how pgdev finds and saves it. Call `report_source <directory>`
-in the configure script, so that `pgdev info` can tell which commit was built.
+First look for a setting: the comment at the top of
+`~/pgdev/.core/blueprints/<component>.configure.sh` lists them, and most have one for more
+arguments, such as `PG_CONFIGURE_ARGS="--with-llvm"` or `MOBILITYDB_CMAKE_ARGS=-DALL=ON`.
+
+If there is none, give the instance a script of its own with
+`pgdev scripts <name> <component> <configure|build|test> --own` and change that file. **Do
+not edit `~/pgdev/.core/blueprints/`**: all instances use those scripts. `pgdev scripts <name>`
+shows which are used, and `--shared` goes back.
+
+To add a component, add its name to `pgdev.components` in the instance. A new one is
+`<component>.configure.sh`, `.build.sh` and `.test.sh`, in the instance or in
+`~/pgdev/blueprints/`. `~/pgdev/.core/lib/blueprint.sh` has functions for them. Read every
+setting as `${NAME:-default}`: that is how pgdev finds and saves it. Call
+`report_source <directory>` in the configure script, so that `pgdev info` can tell which
+commit was built.

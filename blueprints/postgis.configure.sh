@@ -14,7 +14,7 @@ case "${POSTGIS_SOURCE_METHOD:-tarball}" in
 	tarball)
 		version="${POSTGIS_VERSION:-3.6}"
 		if [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]]; then
-			present=$(cat "$notes_dir/postgis" 2> /dev/null || true)
+			present=$(tree_version "$src_dir")
 			if [ -d "$src_dir" ] && [ "${present%.*}" = "$version" ]; then
 				version=$present
 			else

@@ -31,7 +31,7 @@ makes it easy to find all related files and manage the installation.
 ~/pgdev/
 ├── instances/              # Your database instances
 │   └── pg18/
-│       ├── 01_postgres.*.sh   # The scripts of its components, yours to edit
+│       ├── pgdev.components   # Its components, in the order they are built
 │       ├── pgdev.env          # Build settings (source method, build type, ...)
 │       ├── src/               # Sources: release tarballs, git worktrees, clones
 │       ├── install/           # What is installed
@@ -42,6 +42,7 @@ makes it easy to find all related files and manage the installation.
 │       ├── test-runs/         # Results of 'pgdev test', one directory for each run
 │       ├── state/             # What was built, from which commit
 │       └── pgdev.conf         # Port, version and arguments of initdb
+├── blueprints/             # Your own blueprints (optional)
 ├── templates/              # Your own templates (optional)
 └── .core -> a checkout of this repository
 ```
@@ -66,9 +67,23 @@ Blueprints read their configuration from environment variables
 blueprint as a single, unified script that handles multiple build
 scenarios without duplicating files.
 
-A **Template** is a directory containing symlinks to blueprints and a
-**`pgdev.env`** file that provides default values for the environment
-variables. For example, the `base_git` template sets
+All instances use the same scripts, so an improvement of a blueprint
+reaches them with their next build. When an instance needs something that is
+not a setting, give it a script of its own:
+
+```bash
+pgdev scripts pg18 postgres configure --own   # ~/pgdev/instances/pg18/postgres.configure.sh
+pgdev scripts pg18                            # which scripts does it use?
+pgdev scripts pg18 postgres --shared          # back to the shared ones
+```
+
+A blueprint in `~/pgdev/blueprints/` goes before the one of the tool with the
+same name.
+
+A **Template** is a directory with a **`pgdev.components`** file, which lists
+the components in the order they are built, and a **`pgdev.env`** file that
+provides default values for the settings. It can have scripts too, which each
+instance then gets as its own. For example, the `base_git` template sets
 `PG_SOURCE_METHOD=worktree` while the `base` template sets
 `PG_SOURCE_METHOD=tarball` — both use the same underlying blueprint.
 
@@ -102,8 +117,7 @@ PG_BUILD_TYPE=debug PG_BUILD_SYSTEM=meson PG_GIT_REF=master pgdev create pg-dev 
 ```
 
 Your own templates go in `~/pgdev/templates/<name>/`, which is searched
-before the templates of the tool. A template is a directory with a `pgdev.env`
-and numbered scripts, or links to them.
+before the templates of the tool.
 
 ## Installation
 
@@ -181,6 +195,7 @@ eval "$(pgdev env pg18)"
 
   * **`pgdev configure <name> [component...]`**: Gets the source of components and configures them.
   * **`pgdev build <name> [component...]`**: Compiles and installs components.
+  * **`pgdev scripts <name> [component [step]] [--own|--shared]`**: Shows which scripts an instance uses. `--own` gives it a copy of one to change, `--shared` goes back, and keeps the changed one as `.old`.
   * **`pgdev test <name> <component> [--name run] [-- args]`**: Runs the tests of a component. The arguments are those of its test script, e.g. `pgdev test pg18 postgres -- check-world`.
 
 Without a component, `configure` and `build` take all of them in order. In a
@@ -312,6 +327,11 @@ the other components.
 | `PG_ENABLE_TAP_TESTS` | `no` | `yes` for the tests in Perl |
 
 ### Instance Files
+
+  * **`pgdev.components`**: The names of the components, one on each line, in
+    the order they are built. To add one, add its name and run `pgdev build`.
+    An instance made before there was such a list has numbered scripts, such
+    as `01_postgres.build.sh`, which give the components and the order.
 
   * **`pgdev.env`**: The build settings, as shell assignments of the form
     `NAME="${NAME:-value}"`, so that the environment goes first. You can edit

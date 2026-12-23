@@ -47,15 +47,20 @@ is "tarball" "$(cat "$src/version")" 1.9
 succeeds "the same version" tarball 1.9
 refuses "another version" tarball 1.10
 has "another version" "Delete it"
+rm "$PGDEV_INSTANCE_DIR/state/sources/thing"
+refuses "a tree of an unknown version" tarball 1.9
+echo "PACKAGE_VERSION='1.9'" > "$src/configure"
+succeeds "a tree that says its version" tarball 1.9
 refuses "a release that does not exist" bp "get_tarball 5 '$src-5' 'file://$d/none.tar.gz'"
 
 bp "require_preload a; require_preload b"; bp "require_preload a"
 is "preload" "$(paste -sd' ' "$PGDEV_INSTANCE_DIR/pgdev.manifest")" "requires_preload=a requires_preload=b"
 
-# Every setting that a template gives is one that its scripts use
+# Every template lists components that exist, and gives settings that they use
 for t in "$repo"/templates/*/; do
-	for v in $(sed -n 's/^\([A-Z_]*\)=.*/\1/p' "$t/pgdev.env"); do
-		grep -q "\${$v:-" "$t"/*.sh && pass || fail "$(basename "$t"): no script uses $v"
+	files=$(for c in $(cat "$t/pgdev.components"); do ls "$repo/blueprints/$c".*.sh; done)
+	is "$(basename "$t"): components" "$(echo "$files" | grep -c build)" "$(wc -l < "$t/pgdev.components")"
+	for v in $(sed -n 's/^\([A-Z0-9_]*\)=.*/\1/p' "$t/pgdev.env"); do
+		cat $files | grep -q "\${$v:-" && pass || fail "$(basename "$t"): no script uses $v"
 	done
-	[ -z "$(find "$t" -xtype l)" ] && pass || fail "$(basename "$t"): links to nothing"
 done

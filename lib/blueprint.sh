@@ -50,6 +50,17 @@ newest_version() {
 	echo "$newest"
 }
 
+# Prints the version of the release in a source tree, if it is known: what
+# get_tarball noted, or for a tree from before it did, what its configure says.
+# Usage: tree_version <directory>
+tree_version() {
+	if [ -f "$notes_dir/$(basename "$1")" ]; then
+		cat "$notes_dir/$(basename "$1")"
+	elif [ -f "$1/configure" ]; then
+		sed -n "s/^PACKAGE_VERSION='\\([0-9].*\\)'$/\\1/p" "$1/configure" | head -n 1
+	fi
+}
+
 # Gets a source release, unless the tree has that version already. A tree of
 # another version is left alone, since it may have been changed.
 # Usage: get_tarball <version> <directory> <url> [<url of the md5>]
@@ -57,7 +68,7 @@ get_tarball() {
 	local version=$1 dir=$2 url=$3 md5=${4-} name present file
 	name=$(basename "$dir")
 	if [ -d "$dir" ]; then
-		present=$(cat "$notes_dir/$name" 2> /dev/null || true)
+		present=$(tree_version "$dir")
 		if [ "$present" != "$version" ]; then
 			fail "$dir has version ${present:-(unknown)}, not $version. Delete it to get the other one."
 		fi

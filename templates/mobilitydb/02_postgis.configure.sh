@@ -1,1 +1,0 @@
-../../blueprints/postgis.configure.sh
