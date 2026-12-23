@@ -1,9 +1,9 @@
 #!/bin/bash
-set -e
+. "$PGDEV_LIB"
 
-echo "--- Building MobilityDB v1.3.0-alpha ---"
+echo "--- Building MobilityDB ---"
+[ "${MOBILITYDB_BUILD_TYPE:-Release}" = Debug ] || share_ccache
 
-cd "$PGDEV_SRC_DIR/MobilityDB-1.3.0-alpha/build"
-
-make -j$(nproc)
+cd "$PGDEV_INSTANCE_DIR/build-mobilitydb"
+make -j"$PGDEV_JOBS"
 make install

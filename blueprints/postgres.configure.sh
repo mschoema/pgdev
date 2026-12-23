@@ -1,137 +1,91 @@
 #!/bin/bash
-set -e
+# PostgreSQL. Settings:
+#   PG_SOURCE_METHOD     tarball, worktree or clone
+#   PG_VERSION           for a tarball: 18.7, or 18 for its newest release
+#   PG_GIT_REF           for the others: a branch, tag or commit
+#   PG_GIT_REPO          the repository that a worktree is made from
+#   PG_GIT_UPSTREAM      the URL of a clone
+#   PG_BUILD_SYSTEM      autotools or meson
+#   PG_BUILD_TYPE        release, or debug: assertions and no optimization
+#   PG_CFLAGS            instead of the compiler flags of the build type
+#   PG_CONFIGURE_ARGS    more arguments for configure or meson setup
+#   PG_WITH_OPENSSL      yes or no
+#   PG_ENABLE_TAP_TESTS  yes or no
+. "$PGDEV_LIB"
 
 src_dir="$PGDEV_SRC_DIR/postgresql"
+build_type="${PG_BUILD_TYPE:-release}"
 
-# --- 1. Source Acquisition ---
+# --- 1. Source ---
 case "${PG_SOURCE_METHOD:-tarball}" in
 	tarball)
-		pg_version="${PG_VERSION:-18.1}"
-		pg_url="https://ftp.postgresql.org/pub/source/v$pg_version/postgresql-$pg_version.tar.gz"
-
-		echo "--- Configuring PostgreSQL $pg_version (tarball, ${PG_BUILD_SYSTEM:-autotools}, ${PG_BUILD_TYPE:-release}) ---"
-
-		if [ ! -d "$src_dir" ]; then
-			cd "$PGDEV_SRC_DIR"
-			wget "$pg_url"
-			wget "$pg_url.md5"
-			echo "Verifying checksum..."
-			md5sum -c "postgresql-$pg_version.tar.gz.md5"
-			mkdir -p "$src_dir"
-			tar -xzf "postgresql-$pg_version.tar.gz" --strip-components=1 -C "$src_dir"
-		fi
-		;;
-
-	worktree)
-		pg_git_ref="${PG_GIT_REF:-master}"
-		pg_git_repo="${PG_GIT_REPO:-$HOME/git/postgres}"
-
-		echo "--- Configuring PostgreSQL (worktree: $pg_git_ref, ${PG_BUILD_SYSTEM:-autotools}, ${PG_BUILD_TYPE:-release}) ---"
-
-		if [ ! -d "$src_dir" ]; then
-			local_branch="pgdev/$(basename "$PGDEV_INSTANCE_DIR")"
-			echo "Creating worktree from $pg_git_repo at '$pg_git_ref' (branch: $local_branch)..."
-			git -C "$pg_git_repo" worktree add -b "$local_branch" "$src_dir" "$pg_git_ref"
-
-			# If the ref is a branch with a remote upstream, track the same upstream
-			upstream_remote=$(git -C "$pg_git_repo" config --get "branch.$pg_git_ref.remote" 2>/dev/null || true)
-			upstream_merge=$(git -C "$pg_git_repo" config --get "branch.$pg_git_ref.merge" 2>/dev/null || true)
-			if [ -n "$upstream_remote" ] && [ -n "$upstream_merge" ]; then
-				remote_ref="$upstream_remote/$(basename "$upstream_merge")"
-				echo "Setting upstream to $remote_ref..."
-				git -C "$src_dir" branch --set-upstream-to="$remote_ref"
+		version="${PG_VERSION:-18}"
+		# The newest release when it is new; later, the one that is there
+		if [[ "$version" =~ ^[0-9]+$ ]]; then
+			present=$(cat "$notes_dir/postgresql" 2> /dev/null || true)
+			if [ -d "$src_dir" ] && [ "${present%%.*}" = "$version" ]; then
+				version=$present
+			else
+				version=$(newest_version "$version" https://ftp.postgresql.org/pub/source/ v)
 			fi
 		fi
+		url="https://ftp.postgresql.org/pub/source/v$version/postgresql-$version.tar.gz"
+		get_tarball "$version" "$src_dir" "$url" "$url.md5"
 		;;
-
-	clone)
-		pg_git_ref="${PG_GIT_REF:-master}"
-		pg_git_upstream="${PG_GIT_UPSTREAM:-https://git.postgresql.org/git/postgresql.git}"
-
-		echo "--- Configuring PostgreSQL (clone: $pg_git_ref, ${PG_BUILD_SYSTEM:-autotools}, ${PG_BUILD_TYPE:-release}) ---"
-
-		if [ ! -d "$src_dir" ]; then
-			echo "Cloning from $pg_git_upstream at '$pg_git_ref'..."
-			git clone --branch "$pg_git_ref" "$pg_git_upstream" "$src_dir"
-		fi
+	worktree|clone)
+		version="${PG_GIT_REF:-master}"
+		get_git "$PG_SOURCE_METHOD" "$version" "$src_dir" "${PG_GIT_REPO:-$HOME/git/postgres}" \
+			"${PG_GIT_UPSTREAM:-https://git.postgresql.org/git/postgresql.git}"
 		;;
-
-	*)
-		echo "Error: Unknown PG_SOURCE_METHOD '${PG_SOURCE_METHOD}'. Use 'tarball', 'worktree', or 'clone'." >&2
-		exit 1
-		;;
+	*) fail "Unknown PG_SOURCE_METHOD '$PG_SOURCE_METHOD'. Use tarball, worktree or clone." ;;
 esac
+report_source "$src_dir"
+echo "--- Configuring PostgreSQL $version (${PG_BUILD_SYSTEM:-autotools}, $build_type) ---"
 
-# --- 2. Configure ---
-cd "$src_dir"
-
-# Readline support (command-line editing/history in psql) is unconditional --
-# it's purely a psql UX nicety, not a functional change to Postgres itself.
-# On macOS, Homebrew's readline is keg-only (not on the default compiler
-# search path), so point CPPFLAGS/LDFLAGS at it explicitly.
-if [ "$(uname)" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
-	readline_prefix=$(brew --prefix readline 2>/dev/null || true)
-	if [ -n "$readline_prefix" ]; then
-		export CPPFLAGS="-I$readline_prefix/include ${CPPFLAGS:-}"
-		export LDFLAGS="-L$readline_prefix/lib ${LDFLAGS:-}"
-	fi
-fi
-
-# OpenSSL support (needed for SSL and for data-encryption/TDE work). Off by
-# default so existing instances are unaffected; opt in with PG_WITH_OPENSSL=yes.
-# On macOS, Homebrew's openssl is keg-only (not on the default compiler search
-# path), so point CPPFLAGS/LDFLAGS/PKG_CONFIG_PATH at it explicitly.
-autotools_ssl_opts=""
-meson_ssl_opts=""
-if [ "${PG_WITH_OPENSSL:-no}" = "yes" ]; then
-	autotools_ssl_opts="--with-openssl"
-	meson_ssl_opts="-Dssl=openssl"
-	if [ "$(uname)" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
-		openssl_prefix=$(brew --prefix openssl 2>/dev/null || true)
-		if [ -n "$openssl_prefix" ]; then
-			export CPPFLAGS="-I$openssl_prefix/include ${CPPFLAGS:-}"
-			export LDFLAGS="-L$openssl_prefix/lib ${LDFLAGS:-}"
-			export PKG_CONFIG_PATH="$openssl_prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+# --- 2. Libraries ---
+# On macOS, those of Homebrew are not where the compiler looks
+use_homebrew() {
+	local prefix
+	if [ "$(uname)" = Darwin ] && command -v brew > /dev/null; then
+		prefix=$(brew --prefix "$1" 2> /dev/null || true)
+		if [ -n "$prefix" ]; then
+			export CPPFLAGS="-I$prefix/include ${CPPFLAGS:-}"
+			export LDFLAGS="-L$prefix/lib ${LDFLAGS:-}"
+			export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 		fi
 	fi
-fi
+}
+use_homebrew readline
+if [ "${PG_WITH_OPENSSL:-no}" = yes ]; then use_homebrew openssl; fi
 
-# TAP tests (Perl-based, `make check`/`prove` in most src/test and src/bin
-# subdirectories) require --enable-tap-tests at configure time; off by
-# default since it adds a Perl/IPC::Run dependency. Opt in with
-# PG_ENABLE_TAP_TESTS=yes.
-autotools_tap_opts=""
-if [ "${PG_ENABLE_TAP_TESTS:-no}" = "yes" ]; then
-	autotools_tap_opts="--enable-tap-tests"
-fi
-
+# --- 3. Configure ---
+# The arguments of the user may have quotes
+eval "more_args=(${PG_CONFIGURE_ARGS:-})"
+cd "$src_dir"
 case "${PG_BUILD_SYSTEM:-autotools}" in
 	autotools)
-		case "${PG_BUILD_TYPE:-release}" in
-			debug)
-				export CFLAGS="-O0 -g3 -pipe -march=native"
-				./configure --prefix="$PGDEV_INSTALL_DIR" --with-lz4 $autotools_ssl_opts $autotools_tap_opts --enable-debug --enable-cassert
-				;;
-			*)
-				export CFLAGS="-O2 -g -pipe -march=native"
-				./configure --prefix="$PGDEV_INSTALL_DIR" --with-lz4 $autotools_ssl_opts $autotools_tap_opts
-				;;
-		esac
+		# --enable-depend: a change of a header compiles what includes it
+		args=(--prefix="$PGDEV_INSTALL_DIR" --with-lz4 --enable-depend)
+		flags="-O2 -g -pipe -march=native"
+		if [ "$build_type" = debug ]; then
+			args+=(--enable-debug --enable-cassert)
+			flags="-O0 -g3 -pipe -march=native"
+		fi
+		[ "${PG_WITH_OPENSSL:-no}" != yes ] || args+=(--with-openssl)
+		[ "${PG_ENABLE_TAP_TESTS:-no}" != yes ] || args+=(--enable-tap-tests)
+		export CFLAGS="${PG_CFLAGS:-$flags}"
+		./configure "${args[@]}" ${more_args[@]+"${more_args[@]}"}
+		clean_if_changed postgresql "$CFLAGS ${args[*]} ${PG_CONFIGURE_ARGS:-}"
 		;;
-
 	meson)
-		case "${PG_BUILD_TYPE:-release}" in
-			debug)
-				meson setup build --prefix="$PGDEV_INSTALL_DIR" -Dbuildtype=debug -Dcassert=true $meson_ssl_opts
-				;;
-			*)
-				meson setup build --prefix="$PGDEV_INSTALL_DIR" -Dbuildtype=release $meson_ssl_opts
-				;;
-		esac
+		args=(--prefix="$PGDEV_INSTALL_DIR" -Dbuildtype="$build_type")
+		[ "$build_type" != debug ] || args+=(-Dcassert=true)
+		[ "${PG_WITH_OPENSSL:-no}" != yes ] || args+=(-Dssl=openssl)
+		[ "${PG_ENABLE_TAP_TESTS:-no}" != yes ] || args+=(-Dtap_tests=enabled)
+		[ -z "${PG_CFLAGS:-}" ] || args+=(-Dc_args="$PG_CFLAGS")
+		# Without this, meson keeps the options of the first time
+		[ ! -f build/build.ninja ] || args+=(--reconfigure)
+		meson setup build "${args[@]}" ${more_args[@]+"${more_args[@]}"}
 		;;
-
-	*)
-		echo "Error: Unknown PG_BUILD_SYSTEM '${PG_BUILD_SYSTEM}'. Use 'autotools' or 'meson'." >&2
-		exit 1
-		;;
+	*) fail "Unknown PG_BUILD_SYSTEM '$PG_BUILD_SYSTEM'. Use autotools or meson." ;;
 esac
