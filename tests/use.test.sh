@@ -52,6 +52,8 @@ is "no colors in a pipe" "$(pgdev help | grep -c "$(printf '\033')")" 0
 export PGDEV_ROOT="$root/other" PGDEV_BIN_DIR="$root/bin"
 succeeds "install" "$repo/install.sh"
 succeeds "install twice" "$repo/install.sh"
+CLAUDE_CONFIG_DIR="$root/claude" succeeds "install the skill" "$repo/install.sh" --skill
+is "the skill" "$(sed -n 's/^name: //p' "$root/claude/skills/pgdev/SKILL.md")" pgdev
 succeeds "the installed command" "$root/bin/pgdev" list
 ln -sfn /elsewhere "$root/other/.core"
 refuses "install over another checkout" "$repo/install.sh"

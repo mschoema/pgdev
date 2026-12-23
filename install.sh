@@ -4,7 +4,10 @@
 #   ~/pgdev/.core          this checkout
 #   ~/.local/bin/pgdev     the command, for every shell and program
 #
-# Usage: ./install.sh [--force]
+# Usage: ./install.sh [--skill] [--force]
+#   --skill    also install the skill that explains pgdev to Claude Code, in
+#              ~/.claude/skills. For another agent, link skills/pgdev where it
+#              looks for skills.
 #   --force    replace links that point to another checkout
 set -eu
 
@@ -12,9 +15,11 @@ repo=$(cd "$(dirname "$0")" && pwd)
 root="${PGDEV_ROOT:-$HOME/pgdev}"
 bin="${PGDEV_BIN_DIR:-$HOME/.local/bin}"
 force=no
+skill=no
 for arg in "$@"; do
 	case "$arg" in
 		--force) force=yes ;;
+		--skill) skill=yes ;;
 		*) sed -n '2,/^set/s/^# \{0,1\}//p' "$0"; exit 1 ;;
 	esac
 done
@@ -40,6 +45,9 @@ link() {
 mkdir -p "$root/instances"
 link "$repo" "$root/.core"
 link "$root/.core/bin/pgdev.sh" "$bin/pgdev"
+if [ "$skill" = yes ]; then
+	link "$root/.core/skills/pgdev" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/pgdev"
+fi
 
 case ":$PATH:" in
 	*":$bin:"*) ;;

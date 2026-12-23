@@ -28,31 +28,23 @@ and user-generated instances under a single `~/pgdev` directory. This
 makes it easy to find all related files and manage the installation.
 
 ```
-
-\~/pgdev/
-├── instances/              # User's database instances are created here
+~/pgdev/
+├── instances/              # Your database instances
 │   └── pg18/
-│       ├── src/
-│       ├── install/
-│       ├── data/
+│       ├── 01_postgres.*.sh   # The scripts of its components, yours to edit
+│       ├── pgdev.env          # Build settings (source method, build type, ...)
+│       ├── src/               # Sources: release tarballs, git worktrees, clones
+│       ├── install/           # What is installed
+│       ├── data/              # The cluster
+│       ├── server.conf        # Server settings, included by postgresql.conf
 │       ├── postgresql.log
-│       ├── pgdev.env       # Build configuration (source method, build type, ...)
-│       ├── pgdev.conf      # Runtime metadata (port, version)
-│       └── ...
-│
-├── templates/              # User's personal templates
-├── blueprints/             # User's personal, reusable blueprint scripts
-│
-└── .core/                  # The tool's internal installation files (hidden)
-    ├── bin/
-    │   └── pgdev.sh        # The core logic in a portable bash script
-    ├── shell/
-    │   └── pgdev.sh.env    # Script to be sourced for bash/zsh
-    ├── blueprints/         # Default blueprints shipped with the tool
-    └── templates/          # Default templates shipped with the tool
-        └── base/
-
-````
+│       ├── logs/              # Output of the configure and build scripts
+│       ├── test-runs/         # Results of 'pgdev test', one directory for each run
+│       ├── state/             # What was built, from which commit
+│       └── pgdev.conf         # Port, version and arguments of initdb
+├── templates/              # Your own templates (optional)
+└── .core -> a checkout of this repository
+```
 
 ### Blueprints, Templates, and Environment Files
 
@@ -63,6 +55,11 @@ These scripts map to a component's lifecycle:
 * **`.configure.sh`**: Gets the source and runs configuration.
 * **`.build.sh`**: Compiles and installs the component.
 * **`.test.sh`**: Runs the component's test suite.
+
+The blueprints that come with the tool are `postgres`, `postgis`, `mobilitydb`,
+`h3`, `h3pg`, `pointcloud` and `mest`. Each one lists its settings at the top.
+`lib/blueprint.sh` has functions for your own: getting a release or a git
+worktree, asking for a preloaded library, and so on.
 
 Blueprints read their configuration from environment variables
 (e.g., `PG_BUILD_TYPE`, `PG_SOURCE_METHOD`). This keeps each
@@ -75,12 +72,11 @@ variables. For example, the `base_git` template sets
 `PG_SOURCE_METHOD=worktree` while the `base` template sets
 `PG_SOURCE_METHOD=tarball` — both use the same underlying blueprint.
 
-When `pgdev setup` runs, it sources the instance's `pgdev.env` to set
-defaults, then runs the blueprint scripts. Environment variables passed
-on the command line always take precedence over `pgdev.env` defaults.
-After setup, the resolved configuration is persisted back to
-`pgdev.env`, so subsequent commands (like `pgdev build`) use the same
-settings without requiring the user to re-specify them.
+A setting that you give in the environment goes before the one in
+`pgdev.env`, and is saved there by `new`, `setup`, `configure` and `build`,
+so the next command uses it again. Any variable that a script reads as
+`${NAME:-default}` is a setting. When one that a component uses has changed,
+`pgdev build` configures that component again before it builds.
 
 The following templates are shipped with the tool:
 
@@ -91,6 +87,11 @@ The following templates are shipped with the tool:
 | `base_git` | PostgreSQL | git worktree, autotools, release |
 | `postgis` | PostgreSQL + PostGIS | tarball, meson, release |
 | `mobilitydb` | PostgreSQL + PostGIS + MobilityDB | tarball, autotools, release |
+| `mobilitydb_all` | those + H3, h3-pg, pgPointCloud | with LLVM and every optional module of MobilityDB |
+| `mobilitydb_mest` | those + mest | with assertions, compiled with `-O2` |
+
+MobilityDB is built from `MOBILITYDB_SRC`, such as a git worktree. Without it,
+from `~/git/mobilitydb` if that exists, or else from a release.
 
 Any template's defaults can be overridden at create time via
 environment variables. For example, to create a debug build from git
@@ -100,20 +101,13 @@ using the meson build system:
 PG_BUILD_TYPE=debug PG_BUILD_SYSTEM=meson PG_GIT_REF=master pgdev create pg-dev base_git
 ```
 
-(TODO) The tool also supports a **blueprint override system**. When you use a
-template, **`pgdev`** will first look for templates in your personal
-`~/pgdev/templates/` directory before falling back to the default
-templates shipped with the tool in `~/pgdev/.core/templates/`.
+Your own templates go in `~/pgdev/templates/<name>/`, which is searched
+before the templates of the tool. A template is a directory with a `pgdev.env`
+and numbered scripts, or links to them.
 
 ## Installation
 
-Installation is a two-step process: first install the core tool, then
-configure your shell for seamless integration.
-
 ### Step 1: Install the Core Tool
-
-Clone the repository and run the installer script. This will create the
-`~/pgdev/.core` directory and copy the necessary files into it.
 
 ```bash
 gh repo clone mschoema/pgdev
@@ -121,72 +115,82 @@ cd pgdev
 ./install.sh
 ```
 
-NOTE: The install script above has not been implemented yet. For now,
-manually symlink the cloned repo to `~/pgdev/.core`.
+This makes two links to the checkout, so an update is a `git pull`:
+`~/pgdev/.core`, and `~/.local/bin/pgdev`, which gives every shell, script and
+program the command. Nothing that exists is replaced, unless it is a link and
+you give `--force`.
 
-```bash
-ln -s PATH_TO_PGDEV_GIT_REPO $HOME/pgdev/.core
-```
+`./install.sh --skill` also installs the skill in `skills/pgdev`, which
+explains the tool to Claude Code. For another agent, link that directory where
+it looks for skills.
 
 ### Step 2: Configure Shell Integration
 
-To enable features like the `pgdev switch` command, you need to
-integrate the tool with your shell.
+`pgdev switch` activates an instance in the current shell, for which it needs
+the help of the shell.
 
 #### For `fish` Users (Recommended)
 
-The best experience for `fish` users is via a Fisher plugin. After
-running the main `install.sh` script, install the plugin. The plugin
-will automatically check that the core tool is installed.
+The Fisher plugin has `pgdev switch`, activates the default instance in new
+shells, and completes commands, instances and components.
 
 ```fish
-# First, ensure you've run ./install.sh from the main repo
 fisher install mschoema/pgdev-fish
 ```
 
-#### For `bash` & `zsh` Users (TODO, this is not implemented yet)
+#### For `bash` and `zsh` Users
 
-For `bash` and `zsh`, add the following line to your startup file
-(`.bashrc` for bash, `.zshrc` for zsh).
+`pgdev env` prints what activates an instance:
 
 ```bash
-# Add this line to your ~/.bashrc or ~/.zshrc
-source "$HOME/pgdev/.core/shell/pgdev.sh.env"
+eval "$(pgdev env pg18)"
 ```
-
-After updating your shell file, open a new terminal to start using `pgdev`.
 
 ## Command Reference
 
+`pgdev help` lists the commands, `pgdev <command> --help` explains one. Where
+`[name]` is optional, the active instance is meant.
+
 ### Instance Creation & Setup
 
-  * **`pgdev create <name> <template_name>`**: All-in-one: scaffolds, builds, and starts an instance.
-  * **`pgdev new <name> <template_name>`**: Scaffolds a new instance directory from a template, but does *not* build it.
-  * **`pgdev setup <name>`**: Runs the full `configure` and `build` chain for a scaffolded instance.
-  * **`pgdev init <name>`**: Initializes and configures the cluster for a new instance.
-  * **`pgdev delete <name>`**: Stops and completely removes an instance directory.
+  * **`pgdev create <name> <template> [-- initdb args]`**: All of the next three, and starts the server.
+  * **`pgdev new <name> <template>`**: Makes the directory of an instance from a template.
+  * **`pgdev setup <name>`**: Configures and builds all components.
+  * **`pgdev init <name> [-- initdb args]`**: Creates the cluster and chooses a free port.
+  * **`pgdev reinit [name] [-- initdb args]`**: Wipes the cluster and creates it again, with the same port, server settings and arguments of initdb. New arguments replace the old ones, and `--` alone drops them.
+  * **`pgdev clone <name> <new> [--with-data]`**: Copies an instance in seconds (Linux only). See below.
+  * **`pgdev delete [--force] <name>...`**: Stops and removes instances, with their git worktrees and `pgdev/*` branches. Refuses when a source tree has changes or commits that exist nowhere else.
 
 ### Daily Management
 
-  * **`pgdev list`**: Lists all instances, their status, port, and PostgreSQL version.
-  * **`pgdev start [name]`**: Starts a stopped Postgres instance. Uses the active instance if `<name>` is omitted.
-  * **`pgdev stop [name]`**: Stops a running Postgres instance.
-  * **`pgdev restart [name]`**: Restarts an instance.
-  * **`pgdev status [name]`**: Checks the status of an instance.
+  * **`pgdev list [--json]`**: Lists the instances with their status, port and version. `broken` means that PostgreSQL does not run any more, usually because an upgrade of the system removed a library.
+  * **`pgdev info [name] [--json]`**: Shows the paths, the settings and, for each component, its source, the commit that is installed, and whether the source has changed since.
+  * **`pgdev start|stop|restart|status [name]`**
+  * **`pgdev psql [name] [psql args]`**: Runs `psql`, on the database `postgres` unless one is given.
+  * **`pgdev exec <name> <command>`**: Runs any command with the `PATH`, `PGPORT`, `PGDATA`, `PGHOST` and `PG_CONFIG` of an instance.
+  * **`pgdev logs [name] [-n lines] [-f]`**: Shows the end of the server log. `-f` follows it.
+  * **`pgdev conf [name] [setting[=value]...]`**: Shows or changes server settings: `pgdev conf pg18 work_mem=64MB`. They are kept in `server.conf`. Without a setting, opens `postgresql.conf` in `$EDITOR`.
 
 ### Shell Environment
 
-  * **`pgdev switch <name|default|off>`**: Activates an instance for the current shell session by setting `PATH`, `PGDATA`, etc.
+  * **`pgdev switch <name|default|off>`**: Activates an instance for the current shell session by setting `PATH`, `PGDATA`, etc. (fish plugin)
+  * **`pgdev env [--fish] [name]`**: Prints what activates an instance, for `eval`.
   * **`pgdev default <name>`**: Sets an instance as the default for all new shell sessions.
 
-### Development & Interaction
+### Building and Testing
 
-  * **`pgdev configure <name> <component>`**: (Re-)configures a single component within an instance.
-  * **`pgdev build <name> <component>`**: (Re-)compiles a single component within an instance.
-  * **`pgdev test <name> <component>`**: Runs the test suite for a single component.
-  * **`pgdev psql [name]`**: Connects to the instance using `psql`.
-  * **`pgdev logs [name]`**: Tails the main log file for the instance.
-  * **`pgdev conf [name]`**: Opens postgresql.conf for the instance using the user's default editor.
+  * **`pgdev configure <name> [component...]`**: Gets the source of components and configures them.
+  * **`pgdev build <name> [component...]`**: Compiles and installs components.
+  * **`pgdev test <name> <component> [--name run] [-- args]`**: Runs the tests of a component. The arguments are those of its test script, e.g. `pgdev test pg18 postgres -- check-world`.
+
+Without a component, `configure` and `build` take all of them in order. In a
+terminal the output is shown; elsewhere only the result, and the errors if it
+fails. `-v` and `-q` choose, and a log is always kept. `-j N` sets the number
+of jobs and `--cpus 0-3` the processors.
+
+If `ccache` is installed it is used, also between instances, so a second
+instance of the same version takes much less time. `PGDEV_CCACHE=no` turns it
+off.
 
 ## Example Workflows
 
@@ -219,16 +223,31 @@ After updating your shell file, open a new terminal to start using `pgdev`.
 
     ```bash
     pgdev switch mobility-dev
-    # Switched to pgdev instance: mobility-dev
     ```
 
 5.  **Edit extension code and quickly recompile just that component.**
 
     ```bash
-    # (Make code changes in ~/pgdev/instances/mobility-dev/src/MobilityDB-...)
+    # (Make code changes in ~/git/mobilitydb, or where MOBILITYDB_SRC says)
     pgdev build mobility-dev mobilitydb
     pgdev restart
     ```
+
+### Trying a branch in a copy
+
+`pgdev clone` makes an instance that is independent of the original: you can
+change or delete either. It shares the disk blocks where the file system can
+(btrfs, xfs). The cluster is empty, or with `--with-data` a copy of the
+original one, whose server may be running. The source and build trees are not
+copied: a component is configured the first time you build it in the copy.
+
+```bash
+git -C ~/git/mobilitydb worktree add ~/git/mobilitydb-fix fix_branch
+pgdev clone mobility-dev try-fix
+MOBILITYDB_SRC=~/git/mobilitydb-fix pgdev build try-fix mobilitydb
+pgdev test try-fix mobilitydb -- tcbuffer
+pgdev delete try-fix
+```
 
 ### From a git repository
 
@@ -274,40 +293,46 @@ branch are automatically cleaned up.
 
 ### Environment Variables
 
-The PostgreSQL blueprint is controlled by the following environment
-variables. These can be set on the command line at create time, or
-edited in an instance's `pgdev.env` file after creation.
+Settings can be given on the command line, or edited in the `pgdev.env` of an
+instance. These are for PostgreSQL; the scripts in `blueprints/` list those of
+the other components.
 
 | Variable | Default | Description |
 |---|---|---|
 | `PG_SOURCE_METHOD` | `tarball` | `tarball`, `worktree`, or `clone` |
 | `PG_BUILD_SYSTEM` | `autotools` | `autotools` or `meson` |
 | `PG_BUILD_TYPE` | `release` | `release` or `debug` (enables `-O0 -g3`, `--enable-debug`, `--enable-cassert`) |
-| `PG_VERSION` | `18.1` | PostgreSQL version (for tarball source) |
+| `PG_VERSION` | `18` | PostgreSQL version (for tarball source): `18.7`, or `18` for its newest release |
 | `PG_GIT_REF` | `master` | Branch, tag, or commit (for git source) |
 | `PG_GIT_REPO` | `~/git/postgres` | Path to local repository (for worktree source) |
 | `PG_GIT_UPSTREAM` | `git.postgresql.org` | Remote URL (for clone source) |
+| `PG_CFLAGS` | by build type | Compiler flags, instead of those of the build type |
+| `PG_CONFIGURE_ARGS` | | More arguments for `configure` or `meson setup`, e.g. `--with-llvm` |
+| `PG_WITH_OPENSSL` | `no` | `yes` for SSL |
+| `PG_ENABLE_TAP_TESTS` | `no` | `yes` for the tests in Perl |
 
 ### Instance Files
 
-  * **`pgdev.env`**: Shell-sourceable file containing the instance's
-    build configuration. Created at scaffold time from the template's
-    defaults, then updated with the resolved values after setup.
-    Variables use the `${VAR:-default}` pattern, so environment
-    variables passed on the command line always take precedence. You can
-    edit this file directly to change an instance's configuration
-    before rebuilding.
+  * **`pgdev.env`**: The build settings, as shell assignments of the form
+    `NAME="${NAME:-value}"`, so that the environment goes first. You can edit
+    it; comments stay.
 
-  * **`pgdev.conf`**: Auto-generated after a successful build (e.g.,
-    `~/pgdev/instances/pg18/pgdev.conf`). Stores runtime metadata,
-    primarily the **port** number and the PostgreSQL **version** string.
+  * **`server.conf`**: The port, the preloaded libraries and what
+    `pgdev conf` sets. `postgresql.conf` includes it at its end, so these
+    settings go before those in that file, and stay after a `pgdev reinit`.
 
-  * **`pgdev.manifest`**: Communication channel between blueprints
-    during the build process. Allows blueprints to declare runtime
-    requirements. For example, the MobilityDB blueprint writes
-    `requires_preload=postgis-3` to the manifest. The `pgdev create`
-    command reads this file and automatically configures
-    `shared_preload_libraries` in `postgresql.conf`.
+  * **`pgdev.conf`**: Written by `pgdev init`: the port, the version and the
+    arguments of initdb.
+
+  * **`pgdev.manifest`**: Lets blueprints declare runtime requirements. The
+    MobilityDB blueprint writes `requires_preload=postgis-3` to it, which
+    `pgdev init` turns into `shared_preload_libraries`.
+
+## Tests
+
+`tests/run.sh` tests the tool itself in some seconds, in a temporary
+directory. It copies a PostgreSQL from one of your instances, or from
+`PGDEV_TEST_PG`.
 
 ## Uninstalling
 
@@ -315,14 +340,13 @@ To uninstall `pgdev`, you must remove the installed files and undo the shell int
 
 1.  **Remove the core installation.**
     ```bash
-    rm -rf ~/pgdev/.core
+    rm ~/pgdev/.core ~/.local/bin/pgdev
+    rm ~/.claude/skills/pgdev    # if you installed the skill
     ```
 2.  **Remove the shell integration.**
       * For `fish` users: `fisher remove mschoema/pgdev-fish`.
-      * For `bash`/`zsh` users: Remove the `source` line from your `.bashrc` or `.zshrc`.
 3.  **Remove your blueprints and templates (optional).**
     ```bash
-    rm -rf ~/pgdev/blueprints
     rm -rf ~/pgdev/templates
     ```
 
