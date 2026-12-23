@@ -123,7 +123,7 @@ port_is_busy() {
 find_available_port() {
 	local used_ports port=${PGDEV_FIRST_PORT:-5432}
 	used_ports=$(cat "$INSTANCES_DIR"/*/pgdev.conf 2> /dev/null | sed -n 's/^port=//p' || true)
-	while echo "$used_ports" | grep -q -x "$port" || port_is_busy "$port"; do
+	while grep -q -x "$port" <<< "$used_ports" || port_is_busy "$port"; do
 		port=$((port + 1))
 	done
 	echo "$port"
@@ -195,7 +195,11 @@ create_cluster() {
 	shift
 
 	msg_info "Initializing database cluster..."
-	"$instance_dir/install/bin/initdb" -D "$instance_dir/data" --no-locale -E UTF8 "$@"
+	mkdir -p "$instance_dir/logs"
+	if ! "$instance_dir/install/bin/initdb" -D "$instance_dir/data" --no-locale -E UTF8 "$@" > "$instance_dir/logs/initdb.log" 2>&1; then
+		tail -n 15 "$instance_dir/logs/initdb.log" >&2
+		die "initdb failed. Log: $instance_dir/logs/initdb.log"
+	fi
 	set_server_setting "$instance_name" port "$port"
 
 	# The libraries that components need preloaded, each once
@@ -281,11 +285,13 @@ env_file_line() {
 }
 
 # Loads pgdev.env and saves what the environment changes or adds in it. The
-# names of the variables that changed are left in CHANGED_VARIABLES.
+# names of the variables that changed are left in CHANGED_VARIABLES. With "keep"
+# as the second argument, nothing is saved.
 CHANGED_VARIABLES=""
 load_build_settings() {
-	local instance_dir=$1
+	local instance_dir=$1 save=${2:-save}
 	local env_file="$instance_dir/pgdev.env" line name defaults known
+	local new_file="$env_file.$$"
 	[ -f "$env_file" ] || touch "$env_file"
 	# shellcheck disable=SC2016
 	defaults=$(env -i HOME="$HOME" PATH="$PATH" bash -c \
@@ -296,6 +302,7 @@ load_build_settings() {
 	set +a
 
 	CHANGED_VARIABLES=""
+	[ "$save" = save ] || return 0
 	known=" $(env_file_variables "$env_file" | tr '\n' ' ')"
 	while IFS= read -r line || [ -n "$line" ]; do
 		name=${line%%=*}
@@ -305,21 +312,21 @@ load_build_settings() {
 		else
 			printf '%s\n' "$line"
 		fi
-	done < "$env_file" > "$env_file.new"
+	done < "$env_file" > "$new_file"
 	for name in $(blueprint_variables "$instance_dir"/*.configure.sh "$instance_dir"/*.build.sh); do
 		if [[ "$known" != *" $name "* ]] && [ -n "${!name+set}" ]; then
-			env_file_line "$name" "${!name}" >> "$env_file.new"
+			env_file_line "$name" "${!name}" >> "$new_file"
 			export "${name?}"
 			CHANGED_VARIABLES="$CHANGED_VARIABLES $name"
 		fi
 	done
 	if [ -n "$CHANGED_VARIABLES" ]; then
-		mv "$env_file.new" "$env_file"
+		mv "$new_file" "$env_file"
 		for name in $CHANGED_VARIABLES; do
 			msg_info "Saved in pgdev.env: $name=${!name-}"
 		done
 	else
-		rm "$env_file.new"
+		rm "$new_file"
 	fi
 }
 
@@ -416,12 +423,12 @@ component_settings() {
 # Says why a component must be configured before it is built, or prints nothing.
 why_configure() {
 	local instance_name=$1 component=$2 name variable
-	local file="$INSTANCES_DIR/$1/state/$(component_name "$2")"
 	[ -f "$INSTANCES_DIR/$1/$2.configure.sh" ] || return 0
-	if [ -f "$file" ]; then
-		if ! grep -q '^configured_at=' "$file"; then
-			echo "not configured yet"
-		elif [ "$(grep '^setting\.' "$file")" != "$(component_settings "$1" "$2")" ]; then
+	name=$(component_name "$component")
+	if [ -n "$(get_state "$instance_name" "$name" configure)" ]; then
+		echo "not configured in this instance yet"
+	elif [ -n "$(get_state "$instance_name" "$name" configured_at)" ]; then
+		if [ "$(grep '^setting\.' "$INSTANCES_DIR/$1/state/$name" || true)" != "$(component_settings "$1" "$2")" ]; then
 			echo "settings changed since it was configured"
 		fi
 	else
@@ -450,6 +457,7 @@ lock_instance() {
 }
 
 # Sets the environment of the blueprint scripts.
+# Usage: prepare_build <instance_name> [keep], see load_build_settings
 VERBOSE=auto
 JOBS=""
 CPUS=""
@@ -461,7 +469,7 @@ prepare_build() {
 	export PGDEV_SRC_DIR="$instance_dir/src"
 	export PGDEV_LIB="$CORE_DIR/lib/blueprint.sh"
 	mkdir -p "$PGDEV_SRC_DIR" "$instance_dir/logs"
-	load_build_settings "$instance_dir"
+	load_build_settings "$instance_dir" "${2-}"
 
 	# Nothing of the instance that the shell has active may get into a build
 	unset PGDATA PGPORT PGHOST PGHOSTADDR PGDATABASE PGSERVICE PG_CONFIG
@@ -570,11 +578,9 @@ build_component() {
 	commit=$(source_commit "$dir")
 	changes=$(source_changes "$dir")
 	run_logged "Building $name" "$instance_dir/logs/$name.build.log" "$instance_dir/$component.build.sh" || return 1
-	if [ -f "$instance_dir/state/$name" ]; then
-		set_state "$instance_name" "$name" built_at "$(date '+%Y-%m-%d %H:%M:%S')"
-		set_state "$instance_name" "$name" built_commit "$commit"
-		set_state "$instance_name" "$name" built_changes "$changes"
-	fi
+	set_state "$instance_name" "$name" built_at "$(date '+%Y-%m-%d %H:%M:%S')"
+	set_state "$instance_name" "$name" built_commit "$commit"
+	set_state "$instance_name" "$name" built_changes "$changes"
 }
 
 # --- Command Functions ---
@@ -587,8 +593,7 @@ list_templates() {
 cmd_new() {
 	# --- Argument Parsing ---
 	if [ $# -ne 2 ]; then
-		msg_error "Usage: pgdev new <instance_name> <template_name>"
-		return 1
+		die "$(command_usage new)"
 	fi
 	local instance_name=$1
 	local template_name=$2
@@ -666,7 +671,7 @@ parse_build_option() {
 
 cmd_init() {
 	if [ $# -lt 1 ]; then
-		die "Usage: pgdev init <instance_name> [-- <extra initdb args>]"
+		die "$(command_usage init)"
 	fi
 	local instance_name=$1
 	shift
@@ -718,7 +723,7 @@ cmd_reinit() {
 		shift
 		initdb_args=$(quote_args "$@")
 	elif [ $# -gt 0 ]; then
-		die "Usage: pgdev reinit [instance_name] [-- <extra initdb args>]"
+		die "$(command_usage reinit)"
 	fi
 
 	stop_instance "$instance_name"
@@ -734,8 +739,7 @@ cmd_reinit() {
 cmd_create() {
 	# --- Argument Parsing ---
 	if [ $# -lt 2 ]; then
-		msg_error "Usage: pgdev create <instance_name> <template_name> [-- <extra initdb args>]"
-		return 1
+		die "$(command_usage create)"
 	fi
 	local instance_name=$1
 	local template_name=$2
@@ -769,8 +773,8 @@ stop_instance() {
 }
 
 cmd_delete() {
-	local usage="Usage: pgdev delete [--force] <instance_name>..."
-	local force=no name
+	local usage force=no name
+	usage=$(command_usage delete)
 	local -a names=()
 	for name in "$@"; do
 		case "$name" in
@@ -1234,7 +1238,7 @@ cmd_info() {
 		elif [ -n "$(get_state "$instance_name" "$name" configured_at)" ]; then
 			printf '  %-12s not built since it was configured\n' ""
 		else
-			printf '  %-12s built before pgdev kept the commit: not known which\n' ""
+			printf '  %-12s not built, or before pgdev kept the commit\n' ""
 		fi
 	done
 	[ "$json" = no ] || printf '\n  ]\n}\n'
@@ -1298,6 +1302,7 @@ cmd_clone() {
 	# a component is configured when it is built the next time. ---
 	for name in $(list_components "$source"); do
 		name=$(component_name "$name")
+		set_state "$new" "$name" configure needed
 		set_state "$new" "$name" source "$(component_source "$source" "$name")"
 		for line in built_at built_commit built_changes; do
 			set_state "$new" "$name" "$line" "$(get_state "$source" "$name" "$line")"
@@ -1319,8 +1324,7 @@ cmd_clone() {
 		set_server_setting "$new" port "$(get_instance_config "$new" port)"
 		include_server_conf "$new"
 	else
-		eval "create_cluster \"\$new\" $initdb_args" > "$new_dir/initdb.log" 2>&1 || { cat "$new_dir/initdb.log" >&2; die "initdb failed."; }
-		rm "$new_dir/initdb.log"
+		eval "create_cluster \"\$new\" $initdb_args"
 	fi
 	trap - EXIT
 	start_instance "$new"
@@ -1334,8 +1338,7 @@ cmd_switch() {
 
 cmd_default() {
 	if [ $# -ne 1 ]; then
-		msg_error "Usage: pgdev default <instance_name>"
-		return 1
+		die "$(command_usage default)"
 	fi
 	local instance_name=$1
 	check_instance_exists "$instance_name"
@@ -1442,7 +1445,8 @@ cmd_test() {
 	fi
 	export PGDEV_TEST_DIR="$instance_dir/test-runs/$run"
 
-	prepare_build "$instance_name"
+	# Several tests can run at once, and only a build changes the settings
+	prepare_build "$instance_name" keep
 	if [ "$(is_up_to_date "$instance_name" "$name" "$(component_source "$instance_name" "$name")")" = no ]; then
 		msg_info "NOTE: the source of $name changed since it was built. The tests use what is installed: 'pgdev build $instance_name $name'."
 	fi

@@ -59,8 +59,10 @@ is "commit that was built" "$(sed -n 's/^built_commit=//p' "$instances/e/state/e
 
 # Scripts without a state, as in instances of before
 rm -r "$instances/e/state"
+git clone -q "$root/src2" "$instances/e/src/ext"
 succeeds "build without a state" pgdev build e ext
 lacks "build without a state" Configuring
+is "the commit is kept from then on" "$(sed -n 's/^built_commit=//p' "$instances/e/state/ext")" "$(git -C "$root/src2" rev-parse HEAD 2> /dev/null)"
 EXT_SRC="$root/src1" succeeds "build without a state, other source" pgdev build e ext
 has "build without a state, other source" Configuring
 

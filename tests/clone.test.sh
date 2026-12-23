@@ -53,7 +53,7 @@ is "settings" "$(pgdev psql a-b -XAtc "select current_setting('work_mem'), curre
 is "no data" "$(pgdev psql a-b -XAtc "select count(*) from pg_class where relname = 't'")" 0
 is "data" "$(pgdev psql with -XAtc 'select x from t') $(pgdev psql with2 -XAtc 'select x from t')" "7 7"
 succeeds "build in the copy" pgdev build a-b ext
-has "build in the copy" "not configured yet"
+has "build in the copy" "not configured in this instance yet"
 has "build with the server running" "pgdev restart a-b"
 
 # Tests
@@ -61,6 +61,8 @@ succeeds "test" pgdev test a-b ext --name first -- some args
 is "directory and arguments" "$(cat "$instances/a-b/test-runs/first/where")" "$instances/a-b/test-runs/first some args"
 has "test" "1 ok, 0 not ok"
 is "server of the instance" "$(cat "$instances/a-b/test-runs/first/output.log")" "ok 1 - $(sed -n 's/^port=//p' "$instances/a-b/pgdev.conf")"
+for i in 1 2 3 4 5; do pgdev test a-b ext --name "same$i" > "$root/same$i" 2>&1 & done; wait
+is "tests at the same time" "$(cat "$root"/same? | grep -c '1 ok, 0 not ok')" 5
 refuses "test with a name that is used" pgdev test a-b ext --name first
 refuses "test that fails" pgdev test a-b ext -- fail
 has "test that fails" "not ok 2 - broken"
