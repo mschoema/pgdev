@@ -160,7 +160,7 @@ check_postgres_works() {
 		die "PostgreSQL is not built in '$1'. Run 'pgdev setup $1' first."
 	fi
 	if ! output=$("$bin/postgres" --version 2>&1); then
-		die "The PostgreSQL of '$1' does not run, build it again: $output"
+		die "The PostgreSQL of '$1' does not run. 'pgdev build $1 --clean' builds it again and keeps the data. $output"
 	fi
 }
 
@@ -406,11 +406,11 @@ load_build_settings() {
 
 # --- Components ---
 # pgdev.components in an instance lists its components, in the order in which
-# they are built. The scripts of a component, <name>.configure.sh, <name>.build.sh
-# and <name>.test.sh, are shared by all instances. A file with that name in the
+# they are built. The scripts of a component, <name>.configure.sh, <name>.build.sh,
+# <name>.test.sh and <name>.clean.sh, are shared by all instances. A file with that name in the
 # instance goes before the shared one. There it can have a number in front, as
 # 03_mobilitydb.build.sh: without a list, that gives the components and the order.
-STEPS="configure build test"
+STEPS="configure build test clean"
 
 # Prints the script of a component that is in the instance itself, if any.
 # Usage: own_script <instance> <component> <step>
@@ -551,15 +551,19 @@ why_configure() {
 	local instance_name=$1 name=$2 variable script checksum
 	script=$(component_script "$1" "$2" configure)
 	[ -n "$script" ] || return 0
-	if [ -n "$(get_state "$1" "$name" configure)" ]; then
-		echo "not configured in this instance yet"
-	elif [ -n "$(get_state "$1" "$name" configured_at)" ]; then
+	case "$(get_state "$1" "$name" configure)" in
+		needed) echo "not configured in this instance yet" && return 0 ;;
+		cleaned) echo "cleaned" && return 0 ;;
+	esac
+	if [ -n "$(get_state "$1" "$name" configured_at)" ]; then
 		checksum=$(get_state "$1" "$name" script)
 		if [ "$(grep '^setting\.' "$INSTANCES_DIR/$1/state/$name" || true)" != "$(component_settings "$1" "$name")" ]; then
 			echo "settings changed since it was configured"
 		elif [ -n "$checksum" ] && [ "$checksum" != "$(cksum < "$script")" ]; then
 			echo "its script changed since it was configured"
 		fi
+	elif [ -f "$INSTANCES_DIR/$1/pgdev.components" ]; then
+		echo "not configured yet"
 	else
 		# Configured before pgdev kept a state: only what changes now is known
 		for variable in $CHANGED_VARIABLES; do
@@ -689,6 +693,21 @@ configure_component() {
 	after=$(component_source "$instance_name" "$name")
 	if [ -n "$before" ] && [ "$before" != "$after" ]; then
 		msg_info "The source of $name is now $after. It was $before."
+	fi
+}
+
+# Removes what a component compiled, so that all of it is compiled again.
+clean_component() {
+	local instance_name=$1 name=$2 script
+	# In a clone there is nothing yet
+	[ "$(get_state "$1" "$2" configure)" != needed ] || return 0
+	script=$(component_script "$1" "$2" clean)
+	# The shared script cleans where the shared build script builds
+	export PGDEV_OWN_BUILD=no
+	if [ -n "$(own_script "$1" "$2" build)" ]; then PGDEV_OWN_BUILD=yes; fi
+	run_logged "Cleaning $name" "$INSTANCES_DIR/$1/logs/$name.clean.log" "$script" || return 1
+	if [ -n "$(component_script "$1" "$2" configure)" ]; then
+		set_state "$1" "$2" configure cleaned
 	fi
 }
 
@@ -1224,7 +1243,7 @@ json_string() {
 }
 
 cmd_list() {
-	local json=no name status port pid version default separator=""
+	local json=no name status port pid version default separator="" broken=no
 	case "${1-}" in
 		"") ;;
 		--json) json=yes ;;
@@ -1251,14 +1270,20 @@ cmd_list() {
 				"$([ "$name" = "$default" ] && echo true || echo false)"
 			separator=,
 		else
+			[ "$status" != broken ] || broken=yes
 			[ "$name" != "$default" ] || name="$name *"
 			printf '%-26s %-11s %-6s %-8s %s\n' "$name" "$status" "${port:--}" "${pid:--}" "${version#PostgreSQL }"
 		fi
 	done
 	if [ "$json" = yes ]; then
 		printf '\n]\n'
-	elif [ -n "$default" ]; then
+		return 0
+	fi
+	if [ -n "$default" ]; then
 		printf '\n* the default instance, which new shells activate\n'
+	fi
+	if [ "$broken" = yes ]; then
+		printf "\nbroken: PostgreSQL misses a library, as after an upgrade of the system. 'pgdev build <name> --clean'\nbuilds it again and keeps the data.\n"
 	fi
 }
 
@@ -1316,6 +1341,7 @@ cmd_info() {
 		echo "Status       $status${pid:+ (PID $pid)}${port:+, port $port}"
 		if [ "$status" = broken ]; then
 			echo "             $("$instance_dir/install/bin/postgres" --version 2>&1 | head -n 1 || true)"
+			echo "             'pgdev build $instance_name --clean' builds it again and keeps the data"
 		fi
 		echo "Version      ${version:-none} (assertions: $assertions, LLVM: $llvm, OpenSSL: $openssl)"
 		echo "Directory    $instance_dir ($size MB)"
@@ -1494,10 +1520,15 @@ cmd_default() {
 
 # Usage: cmd_components <configure|build> <instance_name> [component...]
 cmd_components() {
-	local action=$1 instance_name="" component
+	local action=$1 instance_name="" component clean=no
 	local -a wanted=()
 	shift
 	while [ $# -gt 0 ]; do
+		if [ "$action $1" = "build --clean" ]; then
+			clean=yes
+			shift
+			continue
+		fi
 		parse_build_option "$@" || die "$(command_usage "$action")"
 		if [ "$SHIFT" -eq 0 ]; then
 			if [ -z "$instance_name" ]; then
@@ -1518,9 +1549,17 @@ cmd_components() {
 		done <<< "$(list_components "$instance_name")"
 	fi
 
+	if [ "$clean" = yes ]; then
+		for component in ${wanted[@]+"${wanted[@]}"}; do
+			[ -n "$(component_script "$instance_name" "$component" clean)" ] ||
+				die "There is no clean script for '$component'. Give the instance a $component.clean.sh, or clean its source by hand."
+		done
+	fi
+
 	lock_instance "$instance_name"
 	prepare_build "$instance_name"
 	for component in ${wanted[@]+"${wanted[@]}"}; do
+		[ "$clean" = no ] || clean_component "$instance_name" "$component"
 		"${action}_component" "$instance_name" "$component"
 	done
 	if [ "$action" = build ] && is_running "$instance_name"; then
@@ -1762,7 +1801,7 @@ command_table() {
 	Shell|env [--fish] [name]|Prints what activates an instance: eval "$(pgdev env <name>)"
 	Shell|default <name>|Makes an instance the one that new shells activate.
 	Build|configure <name> [component...] [options]|Gets the source of components and configures them. All without a component.
-	Build|build <name> [component...] [options]|Compiles and installs components. Configures them first if a setting changed.
+	Build|build <name> [component...] [--clean] [options]|Compiles and installs components, configured again if needed. --clean compiles all of it.
 	Build|settings <name> [component]|Lists the build settings with their values. --template <template> for those of a template.
 	Build|scripts <name> [component [step]] [--own/--shared]|Shows which scripts are used. --own copies one to the instance, to change it there.
 	Build|test <name> <component> [--name run] [options] [-- args]|Runs the tests of a component. The results go in test-runs/<run>.

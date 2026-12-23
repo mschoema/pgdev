@@ -17,7 +17,8 @@ pgdev list                      # instances, status, port, version (--json)
 pgdev info <name>               # paths, settings, and which commit of each component is installed (--json)
 ```
 
-Status `broken` means that a system upgrade removed a library: build the instance again.
+Status `broken` means that a system upgrade removed a library: `pgdev build <name> --clean`
+repairs it and keeps the data.
 `no-cluster` needs `pgdev init <name>`.
 
 **Always name the instance.** The shell may have another one active: a bare `psql`,
@@ -91,12 +92,12 @@ meaning (`--template <template>` before there is an instance). Most components h
 arguments, such as `PG_CONFIGURE_ARGS="--with-llvm"` or `MOBILITYDB_CMAKE_ARGS=-DALL=ON`.
 
 If there is none, give the instance a script of its own with
-`pgdev scripts <name> <component> <configure|build|test> --own` and change that file. **Do
+`pgdev scripts <name> <component> <configure|build|test|clean> --own` and change that file. **Do
 not edit `~/pgdev/.core/blueprints/`**: all instances use those scripts. `pgdev scripts <name>`
 shows which are used, and `--shared` goes back.
 
 To add a component, add its name to `pgdev.components` in the instance. A new one is
-`<component>.configure.sh`, `.build.sh` and `.test.sh`, in the instance or in
+`<component>.configure.sh`, `.build.sh`, `.test.sh` and `.clean.sh`, in the instance or in
 `~/pgdev/blueprints/`. `~/pgdev/.core/lib/blueprint.sh` has functions for them. Read every
 setting as `${NAME:-default}`: that is how pgdev finds and saves it. Call
 `report_source <directory>` in the configure script, so that `pgdev info` can tell which

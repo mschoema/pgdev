@@ -56,6 +56,7 @@ These scripts map to a component's lifecycle:
 * **`.configure.sh`**: Gets the source and runs configuration.
 * **`.build.sh`**: Compiles and installs the component.
 * **`.test.sh`**: Runs the component's test suite.
+* **`.clean.sh`**: Removes what was compiled, for `pgdev build --clean`.
 
 The blueprints that come with the tool are `postgres`, `postgis`, `mobilitydb`,
 `h3`, `h3pg`, `pointcloud` and `mest`. Each one lists its settings at the top.
@@ -199,7 +200,7 @@ eval "$(pgdev env pg18)"
 ### Building and Testing
 
   * **`pgdev configure <name> [component...]`**: Gets the source of components and configures them.
-  * **`pgdev build <name> [component...]`**: Compiles and installs components.
+  * **`pgdev build <name> [component...] [--clean]`**: Compiles and installs components, and configures them first when a setting or a script has changed. `--clean` compiles all of it again.
   * **`pgdev settings <name> [component]`**: Lists the build settings, their values and what they are for. `--template <template>` for those of a template.
   * **`pgdev scripts <name> [component [step]] [--own|--shared]`**: Shows which scripts an instance uses. `--own` gives it a copy of one to change, `--shared` goes back, and keeps the changed one as `.old`.
   * **`pgdev test <name> <component> [--name run] [-- args]`**: Runs the tests of a component. The arguments are those of its test script, e.g. `pgdev test pg18 postgres -- check-world`.
@@ -269,6 +270,20 @@ MOBILITYDB_SRC=~/git/mobilitydb-fix pgdev build try-fix mobilitydb
 pgdev test try-fix mobilitydb -- tcbuffer
 pgdev delete try-fix
 ```
+
+### After an upgrade of the system
+
+An upgrade can remove a library that PostgreSQL was built with, as a new
+version of ICU does on Fedora. `pgdev list` then says `broken`. A clean build
+repairs the instance and keeps its data:
+
+```bash
+pgdev build pg18 --clean
+pgdev start pg18
+```
+
+`make` alone is not enough: it does not notice that a library of the system
+has changed.
 
 ### From a git repository
 

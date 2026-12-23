@@ -158,12 +158,25 @@ get_git() {
 	echo "$ref" > "$notes_dir/$name"
 }
 
-# Removes what was compiled with other options, as 'make' does not notice.
+# For a clean script: succeeds if there is something to clean in the directory.
+# If it is not there, a build script of the instance itself may build elsewhere.
+# Usage: has_build <directory>
+has_build() {
+	[ ! -e "$1" ] || return 0
+	if [ "${PGDEV_OWN_BUILD-}" = yes ]; then
+		fail "There is no $1. The instance has a build script of its own, so it needs its own clean script too."
+	fi
+	echo "Nothing to clean: there is no $1"
+	return 1
+}
+
+# Removes what was compiled with other options, or with options that are not
+# known, as 'make' does not notice.
 # Usage: clean_if_changed <name> <options>, in the directory of the Makefile
 clean_if_changed() {
 	local file="$notes_dir/$1.options"
 	mkdir -p "$notes_dir"
-	if [ -f "$file" ] && [ "$(cat "$file")" != "$2" ]; then
+	if [ "$(cat "$file" 2> /dev/null)" != "$2" ] && [ -n "$(find . -name '*.o' -print -quit)" ]; then
 		echo "The options have changed: cleaning"
 		make -s clean > /dev/null
 	fi

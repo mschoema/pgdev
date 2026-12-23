@@ -53,6 +53,12 @@ echo "PACKAGE_VERSION='1.9'" > "$src/configure"
 succeeds "a tree that says its version" tarball 1.9
 refuses "a release that does not exist" bp "get_tarball 5 '$src-5' 'file://$d/none.tar.gz'"
 
+m="$PGDEV_SRC_DIR/m"; mkdir "$m"; printf 'clean:\n\trm -f *.o\n' > "$m/Makefile"
+options() { touch "$m/x.o"; bp "cd '$m'; clean_if_changed m '$1'" > /dev/null; ls "$m" | grep -c '\.o$'; }
+is "objects of unknown options" "$(options -O2)" 0
+is "the same options" "$(options -O2)" 1
+is "other options" "$(options -O0)" 0
+
 bp "require_preload a; require_preload b"; bp "require_preload a"
 is "preload" "$(paste -sd' ' "$PGDEV_INSTANCE_DIR/pgdev.manifest")" "requires_preload=a requires_preload=b"
 

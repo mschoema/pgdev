@@ -44,6 +44,13 @@ is "the own one is kept" "$(cat "$i/one.configure.sh.old")" "echo own"
 succeeds "build with the shared one" pgdev build i one
 is "build with the shared one" "$(log one.configure | head -1)" "shared one fast"
 
+# A component that is added later
+for s in configure build; do sed 's/one/three/' "$b/one.$s.sh" > "$b/three.$s.sh"; done
+echo three >> "$i/pgdev.components"
+succeeds "build of an added component" pgdev build i three
+is "build of an added component" "$(built)" "Configuring three,Building three"
+rm "$b"/three.*
+
 # An instance of before: numbered scripts, no list
 o="$instances/old"; mkdir -p "$o"; touch "$o/pgdev.env"
 cp "$b/one.configure.sh" "$o/02b_one.configure.sh"; cp "$b/one.build.sh" "$o/02b_one.build.sh"
@@ -56,7 +63,7 @@ succeeds "all shared" pgdev scripts old --shared
 is "the list" "$(paste -sd, "$o/pgdev.components")" "two,one,mine"
 is "what is left" "$(cd "$o" && ls *.sh* | paste -sd, -)" "02_two.configure.sh.old,10_mine.build.sh"
 succeeds "build of the converted instance" pgdev build old
-is "the order stays" "$(built)" "Building two,Building one,Building mine"
+is "the order stays, with the shared scripts" "$(built)" "Configuring two,Building two,Configuring one,Building one,Building mine"
 echo three >> "$o/pgdev.components"
 refuses "a component without scripts" pgdev build old one
 has "a component without scripts" "no scripts for 'three'"
