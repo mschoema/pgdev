@@ -245,21 +245,328 @@ remove_worktree() {
 	fi
 }
 
-# Writes the resolved environment variables to an instance's pgdev.env file.
-# Uses the ${VAR:-default} pattern so that user env vars always take precedence.
-_write_env_file() {
-	local env_file=$1
-	cat > "$env_file" <<-EOF
-	PG_SOURCE_METHOD="\${PG_SOURCE_METHOD:-${PG_SOURCE_METHOD:-tarball}}"
-	PG_BUILD_SYSTEM="\${PG_BUILD_SYSTEM:-${PG_BUILD_SYSTEM:-autotools}}"
-	PG_BUILD_TYPE="\${PG_BUILD_TYPE:-${PG_BUILD_TYPE:-release}}"
-	PG_VERSION="\${PG_VERSION:-${PG_VERSION:-18.1}}"
-	PG_GIT_REF="\${PG_GIT_REF:-${PG_GIT_REF:-master}}"
-	PG_GIT_REPO="\${PG_GIT_REPO:-${PG_GIT_REPO:-\$HOME/git/postgres}}"
-	PG_GIT_UPSTREAM="\${PG_GIT_UPSTREAM:-${PG_GIT_UPSTREAM:-https://git.postgresql.org/git/postgresql.git}}"
-	PG_WITH_OPENSSL="\${PG_WITH_OPENSSL:-${PG_WITH_OPENSSL:-no}}"
-	PG_ENABLE_TAP_TESTS="\${PG_ENABLE_TAP_TESTS:-${PG_ENABLE_TAP_TESTS:-no}}"
-	EOF
+# --- Build settings: pgdev.env ---
+# Each line has the form NAME="${NAME:-value}": the environment goes first, and
+# what it gives is saved, so that the next command uses it too.
+
+# Lists the variables a blueprint script takes from the environment: those it
+# reads as ${NAME:-default}, except those of compilers and of libpq.
+blueprint_variables() {
+	cat "$@" 2> /dev/null | grep -oE '\$\{[A-Z][A-Z0-9_]*:?-' | tr -d '${:-' | sort -u |
+		grep -vxE 'PGDEV_.*|PG(DATA|PORT|HOST|USER|DATABASE|OPTIONS)|(C|CPP|CXX|LD)FLAGS|PKG_CONFIG_PATH|PATH|HOME|USER|CC|CXX|TMPDIR|MAKEFLAGS|CCACHE_.*' || true
+}
+
+# Lists the variables that pgdev.env sets.
+env_file_variables() {
+	sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' "$1" 2> /dev/null || true
+}
+
+# Prints a line for pgdev.env. The value is quoted, whatever is in it.
+env_file_line() {
+	local value=$2 c
+	for c in '\' '"' '$' '`' '}'; do
+		value=${value//"$c"/"\\$c"}
+	done
+	# A lone ' ends in a syntax error there, unless it has quotes of its own
+	case "$value" in *"'"*) value="\"$value\"" ;; esac
+	printf '%s="${%s:-%s}"\n' "$1" "$1" "$value"
+}
+
+# Loads pgdev.env and saves what the environment changes or adds in it. The
+# names of the variables that changed are left in CHANGED_VARIABLES.
+CHANGED_VARIABLES=""
+load_build_settings() {
+	local instance_dir=$1
+	local env_file="$instance_dir/pgdev.env" line name defaults known
+	[ -f "$env_file" ] || touch "$env_file"
+	# shellcheck disable=SC2016
+	defaults=$(env -i HOME="$HOME" PATH="$PATH" bash -c \
+		'set -a; . "$1"; shift; for v; do printf "%s=%s\n" "$v" "${!v-}"; done' _ "$env_file" $(env_file_variables "$env_file"))
+	set -a
+	# shellcheck disable=SC1090
+	. "$env_file"
+	set +a
+
+	CHANGED_VARIABLES=""
+	known=" $(env_file_variables "$env_file" | tr '\n' ' ')"
+	while IFS= read -r line || [ -n "$line" ]; do
+		name=${line%%=*}
+		if [[ "$known" == *" $name "* ]] && ! grep -qxF -e "$name=${!name-}" <<< "$defaults"; then
+			env_file_line "$name" "${!name-}"
+			CHANGED_VARIABLES="$CHANGED_VARIABLES $name"
+		else
+			printf '%s\n' "$line"
+		fi
+	done < "$env_file" > "$env_file.new"
+	for name in $(blueprint_variables "$instance_dir"/*.configure.sh "$instance_dir"/*.build.sh); do
+		if [[ "$known" != *" $name "* ]] && [ -n "${!name+set}" ]; then
+			env_file_line "$name" "${!name}" >> "$env_file.new"
+			export "${name?}"
+			CHANGED_VARIABLES="$CHANGED_VARIABLES $name"
+		fi
+	done
+	if [ -n "$CHANGED_VARIABLES" ]; then
+		mv "$env_file.new" "$env_file"
+		for name in $CHANGED_VARIABLES; do
+			msg_info "Saved in pgdev.env: $name=${!name-}"
+		done
+	else
+		rm "$env_file.new"
+	fi
+}
+
+# --- Components ---
+# A component is a set of scripts, such as 03_mobilitydb.configure.sh and
+# 03_mobilitydb.build.sh. Its name is 'mobilitydb'; the prefix gives the order.
+
+# Lists the components of an instance in their order, with the prefix.
+list_components() {
+	local file
+	for file in "$INSTANCES_DIR/$1"/*.configure.sh "$INSTANCES_DIR/$1"/*.build.sh; do
+		if [ -f "$file" ]; then
+			basename "$file" | sed -E 's/\.(configure|build)\.sh$//'
+		fi
+	done | LC_ALL=C sort -u
+}
+
+component_name() {
+	printf '%s\n' "$1" | sed -E 's/^[0-9]+[a-z]?_//'
+}
+
+# Finds a component by its name, also with its prefix or as a file name.
+find_component() {
+	local wanted component
+	wanted=$(printf '%s\n' "$2" | sed -E 's/\.(configure|build|test)\.sh$//')
+	for component in $(list_components "$1"); do
+		if [ "$component" = "$wanted" ] || [ "$(component_name "$component")" = "$wanted" ]; then
+			echo "$component"
+			return 0
+		fi
+	done
+	msg_error "Instance '$1' has no component '$2'. It has: $(list_components "$1" | sed -E 's/^[0-9]+[a-z]?_//' | tr '\n' ' ')"
+	return 1
+}
+
+# What pgdev knows of a component is in state/<component>, as key=value lines:
+# its source, the settings it was configured with, and what was built and when.
+get_state() {
+	sed -n "s/^$3=//p" "$INSTANCES_DIR/$1/state/$2" 2> /dev/null | head -n 1 || true
+}
+
+# Usage: set_state <instance> <component> <key> <value>
+set_state() {
+	local file="$INSTANCES_DIR/$1/state/$2"
+	mkdir -p "${file%/*}"
+	{
+		grep -v "^$3=" "$file" 2> /dev/null || true
+		echo "$3=$4"
+	} > "$file.new"
+	mv "$file.new" "$file"
+}
+
+# Prints the source directory of a component: what its scripts reported, or else
+# what a CMake build or the src directory shows, for scripts that report nothing.
+component_source() {
+	local instance_dir="$INSTANCES_DIR/$1" name=$2 dir base
+	dir=$(get_state "$1" "$name" source)
+	if [ -z "$dir" ]; then
+		dir=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$instance_dir/build-$name/CMakeCache.txt" 2> /dev/null || true)
+	fi
+	if [ -z "$dir" ]; then
+		for dir in "$instance_dir"/src/*/ ""; do
+			base=$(basename "$dir" | tr '[:upper:]' '[:lower:]' | tr -d '_-')
+			case "$base" in
+				"$name"|"$name"[0-9]*|"$name"ql*) break ;;
+			esac
+		done
+	fi
+	echo "${dir%/}"
+}
+
+# Prints the commit of a source directory, if it is a git checkout itself.
+source_commit() {
+	if [ -e "$1/.git" ]; then git -C "$1" rev-parse HEAD 2> /dev/null || true; fi
+}
+
+# Prints a checksum of the uncommitted changes of a source directory, if any.
+source_changes() {
+	if [ -e "$1/.git" ] && ! git -C "$1" diff --quiet HEAD 2> /dev/null; then
+		git -C "$1" diff HEAD | git hash-object --stdin
+	fi
+}
+
+# Prints the settings that the configure script of a component uses.
+component_settings() {
+	local script="$INSTANCES_DIR/$1/$2.configure.sh" name
+	for name in $(blueprint_variables "$script") $(env_file_variables "$INSTANCES_DIR/$1/pgdev.env"); do
+		if grep -qw -- "$name" "$script" 2> /dev/null; then
+			echo "setting.$name=${!name-}"
+		fi
+	done | sort -u
+}
+
+# Says why a component must be configured before it is built, or prints nothing.
+why_configure() {
+	local instance_name=$1 component=$2 name variable
+	local file="$INSTANCES_DIR/$1/state/$(component_name "$2")"
+	[ -f "$INSTANCES_DIR/$1/$2.configure.sh" ] || return 0
+	if [ -f "$file" ]; then
+		if ! grep -q '^configured_at=' "$file"; then
+			echo "not configured yet"
+		elif [ "$(grep '^setting\.' "$file")" != "$(component_settings "$1" "$2")" ]; then
+			echo "settings changed since it was configured"
+		fi
+	else
+		# Configured before pgdev kept a state: only what changes now is known
+		for variable in $CHANGED_VARIABLES; do
+			if grep -qw -- "$variable" "$INSTANCES_DIR/$1/$2.configure.sh"; then
+				echo "$variable changed"
+				return 0
+			fi
+		done
+	fi
+}
+
+# Takes the instance for this process, as two builds at once would mix.
+lock_instance() {
+	local lock="$INSTANCES_DIR/$1/.lock" pid
+	if ! (set -C; echo $$ > "$lock") 2> /dev/null; then
+		pid=$(cat "$lock" 2> /dev/null || true)
+		if [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null; then
+			die "Another pgdev command (process $pid) works on '$1'. Try again when it is done."
+		fi
+		echo $$ > "$lock"
+	fi
+	# shellcheck disable=SC2064
+	trap "rm -f '$lock'" EXIT
+}
+
+# Sets the environment of the blueprint scripts.
+VERBOSE=auto
+JOBS=""
+CPUS=""
+prepare_build() {
+	local instance_dir="$INSTANCES_DIR/$1" dir
+	export PGDEV_INSTANCE=$1
+	export PGDEV_INSTANCE_DIR="$instance_dir"
+	export PGDEV_INSTALL_DIR="$instance_dir/install"
+	export PGDEV_SRC_DIR="$instance_dir/src"
+	export PGDEV_LIB="$CORE_DIR/lib/blueprint.sh"
+	mkdir -p "$PGDEV_SRC_DIR" "$instance_dir/logs"
+	load_build_settings "$instance_dir"
+
+	# Nothing of the instance that the shell has active may get into a build
+	unset PGDATA PGPORT PGHOST PGHOSTADDR PGDATABASE PGSERVICE PG_CONFIG
+	export PATH="$PGDEV_INSTALL_DIR/bin:$PATH"
+
+	# The compilers of ccache, which makes the same build in another instance
+	# quick. PGDEV_CCACHE=no turns it off.
+	if [ "${PGDEV_CCACHE:-yes}" != no ] && command -v ccache > /dev/null; then
+		for dir in /usr/lib64/ccache /usr/lib/ccache /opt/homebrew/opt/ccache/libexec /usr/local/opt/ccache/libexec; do
+			if [ -d "$dir" ]; then
+				export PATH="$dir:$PATH" CCACHE_BASEDIR="${CCACHE_BASEDIR:-$INSTANCES_DIR}"
+				break
+			fi
+		done
+	fi
+
+	if [ -n "$CPUS" ] && ! command -v taskset > /dev/null; then
+		die "--cpus needs taskset, which this system does not have. Use -j."
+	fi
+	if [ -z "$JOBS" ]; then
+		JOBS=${PGDEV_JOBS:-$(${CPUS:+taskset -c "$CPUS"} nproc 2> /dev/null || sysctl -n hw.ncpu 2> /dev/null || echo 4)}
+	fi
+	export PGDEV_JOBS=$JOBS
+}
+
+# Runs a script with its output in a log. In a terminal the output is shown too;
+# otherwise only the result, and the errors if it fails.
+# Usage: run_logged <what> <log file> <script> [args]
+run_logged() {
+	local what=$1 log=$2 script=$3 status=0 start=$SECONDS
+	shift 3
+	local -a command=(bash "$script")
+	[ -z "$CPUS" ] || command=(taskset -c "$CPUS" "${command[@]}")
+	msg_info "$what..."
+	if [ "$VERBOSE" = yes ] || { [ "$VERBOSE" = auto ] && [ -t 1 ]; }; then
+		"${command[@]}" "$@" 2>&1 | tee "$log" || status=$?
+	else
+		"${command[@]}" "$@" > "$log" 2>&1 < /dev/null || status=$?
+		if [ "$status" -ne 0 ]; then show_errors "$log" >&2; fi
+	fi
+	if [ "$status" -ne 0 ]; then
+		msg_error "$what failed after $((SECONDS - start)) s. Log: $log"
+		return 1
+	fi
+	local warnings
+	warnings=$(grep -c 'warning:' "$log" || true)
+	[ "$warnings" -eq 0 ] && warnings="" || warnings=", $warnings warnings"
+	msg_info "$what: done in $((SECONDS - start)) s$warnings. Log: $log"
+}
+
+# Shows the lines of a log that say what went wrong, or else its end.
+show_errors() {
+	local errors
+	errors=$(grep -nE 'error:|Error [0-9]+|ERROR|\*\*\* |undefined reference|FAILED|[Ff]atal|CMake Error|not found' "$1" | head -n 20 || true)
+	if [ -n "$errors" ]; then
+		echo "$errors" | cut -c1-300
+		echo "..."
+		tail -n 5 "$1" | cut -c1-300
+	else
+		tail -n 20 "$1" | cut -c1-300
+	fi
+}
+
+# Configures a component, and keeps the settings and the source it used.
+configure_component() {
+	local instance_name=$1 component=$2 name before after line
+	local instance_dir="$INSTANCES_DIR/$1"
+	name=$(component_name "$component")
+	[ -f "$instance_dir/$component.configure.sh" ] || return 0
+	before=$(component_source "$instance_name" "$name")
+
+	export PGDEV_REPORT="$instance_dir/logs/$name.report"
+	: > "$PGDEV_REPORT"
+	run_logged "Configuring $name" "$instance_dir/logs/$name.configure.log" "$instance_dir/$component.configure.sh" || return 1
+
+	local built
+	built=$(grep '^built_' "$instance_dir/state/$name" 2> /dev/null || true)
+	mkdir -p "$instance_dir/state"
+	{
+		grep '^source=' "$PGDEV_REPORT" | tail -n 1 || true
+		component_settings "$instance_name" "$component"
+		echo "configured_at=$(date '+%Y-%m-%d %H:%M:%S')"
+		[ -z "$built" ] || echo "$built"
+	} > "$instance_dir/state/$name"
+	rm "$PGDEV_REPORT"
+	after=$(component_source "$instance_name" "$name")
+	if [ -n "$before" ] && [ "$before" != "$after" ]; then
+		msg_info "The source of $name is now $after. It was $before."
+	fi
+}
+
+# Builds and installs a component, and keeps which code it was.
+build_component() {
+	local instance_name=$1 component=$2 name why dir commit changes
+	local instance_dir="$INSTANCES_DIR/$1"
+	name=$(component_name "$component")
+	why=$(why_configure "$instance_name" "$component")
+	if [ -n "$why" ]; then
+		msg_info "$name: $why, so it is configured first."
+		configure_component "$instance_name" "$component" || return 1
+	fi
+	[ -f "$instance_dir/$component.build.sh" ] || return 0
+
+	# The code as it is now, since it may change while it is compiled
+	dir=$(component_source "$instance_name" "$name")
+	commit=$(source_commit "$dir")
+	changes=$(source_changes "$dir")
+	run_logged "Building $name" "$instance_dir/logs/$name.build.log" "$instance_dir/$component.build.sh" || return 1
+	if [ -f "$instance_dir/state/$name" ]; then
+		set_state "$instance_name" "$name" built_at "$(date '+%Y-%m-%d %H:%M:%S')"
+		set_state "$instance_name" "$name" built_commit "$commit"
+		set_state "$instance_name" "$name" built_changes "$changes"
+	fi
 }
 
 # --- Command Functions ---
@@ -296,65 +603,52 @@ cmd_new() {
 	cp -Lr "$template_dir/." "$instance_dir/"
 	# Create the empty manifest file for the build process.
 	touch "$instance_dir/pgdev.manifest"
+	load_build_settings "$instance_dir"
 	msg_info "Instance scaffolding complete at: $instance_dir"
 }
 
 cmd_setup() {
-	if [ $# -ne 1 ]; then
-		msg_error "Usage: pgdev setup <instance_name>"
-		return 1
-	fi
-	local instance_name=$1
-	check_instance_exists "$instance_name"
-	local instance_dir="$INSTANCES_DIR/$instance_name"
-
-	msg_info "Beginning setup for instance '$instance_name'..."
-
-	# Export environment variables for the blueprint scripts to use.
-	export PGDEV_INSTANCE_DIR="$instance_dir"
-	export PGDEV_INSTALL_DIR="$instance_dir/install"
-	export PGDEV_SRC_DIR="$instance_dir/src"
-	mkdir -p "$PGDEV_SRC_DIR"
-
-	# Source the instance's environment file (env vars from the user take precedence).
-	# set -a ensures sourced variables are exported to child blueprint processes.
-	local env_file="$instance_dir/pgdev.env"
-	if [ -f "$env_file" ]; then
-		set -a
-		source "$env_file"
-		set +a
-	fi
-
-	# Persist the resolved configuration for future builds.
-	_write_env_file "$env_file"
-
-	# Find and run the blueprint scripts in numerical order.
-	# Using find is more robust than parsing ls.
-	local components=$(find "$instance_dir" -maxdepth 1 -name "*.configure.sh" | sort)
-	if [ -z "$components" ]; then
-		msg_error "No '.configure.sh' blueprint scripts found in instance directory."
-		return 1
-	fi
-
-	for configure_script in $components; do
-		local base_name=$(basename "$configure_script" .configure.sh)
-		local build_script="$instance_dir/$base_name.build.sh"
-
-		if [ ! -f "$build_script" ]; then
-			msg_error "Build script '$build_script' not found for component '$base_name'."
-			return 1
+	[ $# -ge 1 ] || die "$(command_usage setup)"
+	local instance_name="" component components
+	while [ $# -gt 0 ]; do
+		parse_build_option "$@" || die "$(command_usage setup)"
+		if [ "$SHIFT" -eq 0 ]; then
+			[ -z "$instance_name" ] || die "$(command_usage setup)"
+			instance_name=$1
+			SHIFT=1
 		fi
-
-		msg_info "--- Running component: $base_name ---"
-
-		msg_info "Executing configure script: $configure_script"
-		bash "$configure_script"
-
-		msg_info "Executing build script: $build_script"
-		bash "$build_script"
+		shift "$SHIFT"
 	done
+	check_instance_exists "$instance_name"
+	components=$(list_components "$instance_name")
+	[ -n "$components" ] || die "Instance '$instance_name' has no component: no .configure.sh or .build.sh script."
 
+	lock_instance "$instance_name"
+	prepare_build "$instance_name"
+	for component in $components; do
+		configure_component "$instance_name" "$component"
+		build_component "$instance_name" "$component"
+	done
 	msg_info "Setup for instance '$instance_name' is complete."
+}
+
+# Takes an option of the build commands from the arguments. SHIFT gets the number
+# of arguments it used, 0 if the first is not an option.
+SHIFT=0
+parse_build_option() {
+	SHIFT=1
+	case "$1" in
+		-v|--verbose) VERBOSE=yes ;;
+		-q|--quiet) VERBOSE=no ;;
+		-j|--cpus)
+			[ -n "${2-}" ] || return 1
+			if [ "$1" = -j ]; then JOBS=$2; else CPUS=$2; fi
+			SHIFT=2
+			;;
+		-j[0-9]*) JOBS=${1#-j} ;;
+		-*) return 1 ;;
+		*) SHIFT=0 ;;
+	esac
 }
 
 cmd_init() {
@@ -832,36 +1126,52 @@ cmd_default() {
 	msg_info "Default instance set to '$instance_name'."
 }
 
-cmd_run_component_script() {
-	if [ $# -ne 2 ]; then
-		msg_error "Usage: pgdev configure <instance_name> <component_script>"
-		return 1
-	fi
-	local instance_name=$1
-	local component_script=$2
-	check_instance_exists "$instance_name"
-	local instance_dir="$INSTANCES_DIR/$instance_name"
-
-	# Export environment variables for the blueprint scripts to use.
-	export PGDEV_INSTANCE_DIR="$instance_dir"
-	export PGDEV_INSTALL_DIR="$instance_dir/install"
-	export PGDEV_SRC_DIR="$instance_dir/src"
-	mkdir -p "$PGDEV_SRC_DIR"
-
-	# Source the instance's environment file.
-	local env_file="$instance_dir/pgdev.env"
-	if [ -f "$env_file" ]; then
-		set -a
-		source "$env_file"
-		set +a
-	fi
-
-	if [ ! -f "$instance_dir/$component_script" ]; then
-		msg_error "Script '$component_script' not found for instance '$instance_name'."
-		return 1
+# Usage: cmd_components <configure|build> <instance_name> [component...]
+cmd_components() {
+	local action=$1 instance_name="" component
+	local -a wanted=()
+	shift
+	while [ $# -gt 0 ]; do
+		parse_build_option "$@" || die "$(command_usage "$action")"
+		if [ "$SHIFT" -eq 0 ]; then
+			if [ -z "$instance_name" ]; then
+				instance_name=$1
+				check_instance_exists "$instance_name"
+			else
+				component=$(find_component "$instance_name" "$1")
+				wanted+=("$component")
+			fi
+			SHIFT=1
+		fi
+		shift "$SHIFT"
+	done
+	[ -n "$instance_name" ] || die "$(command_usage "$action")"
+	if [ ${#wanted[@]} -eq 0 ]; then
+		while IFS= read -r component; do
+			[ -z "$component" ] || wanted+=("$component")
+		done <<< "$(list_components "$instance_name")"
 	fi
 
-	bash "$instance_dir/$component_script"
+	lock_instance "$instance_name"
+	prepare_build "$instance_name"
+	for component in ${wanted[@]+"${wanted[@]}"}; do
+		"${action}_component" "$instance_name" "$component"
+	done
+	if [ "$action" = build ] && is_running "$instance_name"; then
+		msg_info "The server still has the old code: 'pgdev restart $instance_name'."
+	fi
+}
+
+# Usage: cmd_test <instance_name> <component>
+cmd_test() {
+	[ $# -eq 2 ] || die "$(command_usage test)"
+	check_instance_exists "$1"
+	local component
+	component=$(find_component "$1" "$2")
+	local script="$INSTANCES_DIR/$1/$component.test.sh"
+	[ -f "$script" ] || die "Component '$2' of '$1' has no test script: $script"
+	prepare_build "$1"
+	bash "$script"
 }
 
 # The commands, as "group|command and arguments|description". Both 'pgdev help'
@@ -870,7 +1180,7 @@ command_table() {
 	cat <<-'EOF'
 	Create|create <name> <template> [-- initdb args]|Everything at once: new, setup, init and start.
 	Create|new <name> <template>|Makes the directory of an instance from a template.
-	Create|setup <name>|Configures and builds all components.
+	Create|setup <name> [options]|Configures and builds all components.
 	Create|init <name> [-- initdb args]|Creates the cluster and chooses a port.
 	Create|reinit [name] [-- initdb args]|Wipes the cluster and creates it again: same port, settings and initdb args.
 	Create|delete [--force] <name>...|Stops and removes instances. Refuses if a source tree has unsaved work.
@@ -886,8 +1196,8 @@ command_table() {
 	Shell|switch <name/default/off>|Activates an instance in the current shell (fish plugin).
 	Shell|env [--fish] [name]|Prints what activates an instance: eval "$(pgdev env <name>)"
 	Shell|default <name>|Makes an instance the one that new shells activate.
-	Build|configure <name> <component>|Configures one component.
-	Build|build <name> <component>|Compiles and installs one component.
+	Build|configure <name> [component...] [options]|Gets the source of components and configures them. All without a component.
+	Build|build <name> [component...] [options]|Compiles and installs components. Configures them first if a setting changed.
 	Build|test <name> <component>|Runs the tests of one component.
 	EOF
 }
@@ -902,7 +1212,15 @@ cmd_help() {
 	echo "Usage: pgdev <command> [arguments]"
 	command_table | awk -F'|' '
 		$1 != group {group = $1; print "\n" group ":"}
-		{printf "  %-42s %s\n", $2, $3}'
+		{printf "  %-44s %s\n", $2, $3}'
+	echo ""
+	echo "Options of setup, configure, build and test:"
+	echo "  -v, -q         Show all output, or only the result (as when not in a terminal). A log is always kept."
+	echo "  -j N           Jobs at the same time. --cpus LIST runs on some processors only, as 0-3."
+	echo ""
+	echo "Build settings are variables, as PG_VERSION, PG_BUILD_TYPE or MOBILITYDB_SRC. They are in pgdev.env"
+	echo "of the instance. One given to new, setup, configure or build is saved there:"
+	echo "  PG_VERSION=17 pgdev create pg17 base"
 	echo ""
 	echo "Where [name] is left out, the active instance is meant${PGDEV_INSTANCE:+: $PGDEV_INSTANCE}."
 	echo "Templates: $(ls "$CORE_DIR/templates" 2> /dev/null | tr '\n' ' ')"
@@ -957,10 +1275,10 @@ main() {
 			;;
 
 		# Development & Interaction
-		configure|build|test)
-			cmd_run_component_script "$@"
+		configure|build)
+			cmd_components "$command" "$@"
 			;;
-		psql|exec|env|logs|conf)
+		test|psql|exec|env|logs|conf)
 			"cmd_$command" "$@"
 			;;
 
