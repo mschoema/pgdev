@@ -12,7 +12,7 @@ set -o pipefail
 # --- Global Constants ---
 # Define the root directory for all pgdev operations.
 # The user's instances and the tool's core files live here.
-PGDEV_ROOT="$HOME/pgdev"
+PGDEV_ROOT="${PGDEV_ROOT:-$HOME/pgdev}"
 # Define the path to the tool's internal files.
 CORE_DIR="$PGDEV_ROOT/.core"
 # Define the path where user-generated instances are stored.
@@ -21,22 +21,46 @@ INSTANCES_DIR="$PGDEV_ROOT/instances"
 # --- Helper Functions ---
 # These functions handle common tasks used by multiple commands.
 
-# A simple colorized message printer.
 # Usage: msg_info "This is an info message."
+# Colors are for terminals: a log file or a program reading the output gets
+# plain text.
 msg_info() {
-	echo -e "\033[0;32m[INFO]\033[0m $1"
+	if [ -t 1 ] && [ -z "${NO_COLOR-}" ]; then
+		printf '\033[0;32m[INFO]\033[0m %s\n' "$1"
+	else
+		printf '[INFO] %s\n' "$1"
+	fi
 }
-# Usage: msg_info "This is an error message."
+# Usage: msg_error "This is an error message."
 msg_error() {
-	echo -e "\033[0;31m[ERROR]\033[0m $1" >&2
+	if [ -t 2 ] && [ -z "${NO_COLOR-}" ]; then
+		printf '\033[0;31m[ERROR]\033[0m %s\n' "$1" >&2
+	else
+		printf '[ERROR] %s\n' "$1" >&2
+	fi
+}
+# Prints an error message and ends the command.
+die() {
+	msg_error "$1"
+	exit 1
+}
+
+# An instance name becomes a directory that 'delete' removes, so an empty name,
+# '.' or one with a slash must never get through.
+check_instance_name() {
+	if [[ ! "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+		msg_error "'$1' is not a valid instance name (letters, digits, '.', '_' and '-')."
+		return 1
+	fi
 }
 
 # A function to check if an instance exists and is valid.
 # Usage: check_instance_exists "my-instance"
 check_instance_exists() {
 	local instance_name=$1
+	check_instance_name "$instance_name" || return 1
 	if [ ! -d "$INSTANCES_DIR/$instance_name" ]; then
-		msg_error "Instance '$instance_name' not found."
+		msg_error "Instance '$instance_name' not found. See 'pgdev list'."
 		return 1
 	fi
 }
@@ -62,46 +86,141 @@ get_instance_name() {
 # Reads a specific key from an instance's pgdev.conf file.
 # Usage: port=$(get_instance_config "my-instance" "port")
 get_instance_config() {
-	local instance_name=$1
-	local config_key=$2
-	local config_file="$INSTANCES_DIR/$instance_name/pgdev.conf"
+	local config_file="$INSTANCES_DIR/$1/pgdev.conf"
 
 	if [ ! -f "$config_file" ]; then
-		msg_error "Configuration file for '$instance_name' not found."
+		msg_error "Instance '$1' has no cluster yet. Create it with 'pgdev init $1'."
 		return 1
 	fi
-
-	grep "^$config_key=" "$config_file" | cut -d'=' -f2
+	sed -n "s/^$2=//p" "$config_file" | head -n 1
 }
 
-# Finds the next available TCP port, starting from 5432.
-# It checks all existing pgdev.conf files to determine which ports are in use.
-find_available_port() {
-	# Gather all ports currently in use from existing instances' config files.
-	local used_ports
-	if [ -d "$INSTANCES_DIR" ] && [ -n "$(ls -A "$INSTANCES_DIR")" ]; then
-		# This command finds all pgdev.conf files, extracts the 'port=...' line,
-		# and cuts out just the number.
-		used_ports=$(grep '^port=' "$INSTANCES_DIR"/*/pgdev.conf | cut -d'=' -f2)
-	else
-		# If no instances exist, the list is empty.
-		used_ports=""
-	fi
+# Writes the port, the version and the initdb arguments of an instance.
+write_instance_config() {
+	local instance_dir=$1 port=$2 initdb_args=$3
+	{
+		echo "port=$port"
+		echo "version=$("$instance_dir/install/bin/pg_config" --version)"
+		echo "initdb_args=$initdb_args"
+	} > "$instance_dir/pgdev.conf"
+}
 
-	local port=5432
-	# Loop indefinitely until an open port is found.
-	while true; do
-		# Check if the current port is in the list of used ports.
-		# `grep -q -w` searches for the exact port number quietly.
-		# The `!` inverts the result, so the 'if' block runs when the port is *not* found.
-		if ! echo "$used_ports" | grep -q -w "$port"; then
-			# If the port is not in the list, it's available.
-			echo "$port"
-			return 0
-		fi
-		# If the port was found, increment and check the next one.
-		((port++))
+# Succeeds if a server listens on the port, one of pgdev or any other.
+port_is_busy() {
+	[ -S "/tmp/.s.PGSQL.$1" ] || (exec 3<> "/dev/tcp/127.0.0.1/$1") 2> /dev/null
+}
+
+# Finds the next available TCP port, starting from 5432: one that no instance
+# has, running or not, and that no other server uses now.
+find_available_port() {
+	local used_ports port=5432
+	used_ports=$(cat "$INSTANCES_DIR"/*/pgdev.conf 2> /dev/null | sed -n 's/^port=//p' || true)
+	while echo "$used_ports" | grep -q -x "$port" || port_is_busy "$port"; do
+		port=$((port + 1))
 	done
+	echo "$port"
+}
+
+# Gives an instance a port and writes its pgdev.conf. The lock keeps instances
+# that are created at the same time from getting the same port.
+reserve_port() {
+	local instance_dir=$1 initdb_args=$2
+	local lock="$PGDEV_ROOT/.port.lock" tries=0
+	until mkdir "$lock" 2> /dev/null; do
+		tries=$((tries + 1))
+		# Held for milliseconds, so an old lock is one of a command that was killed
+		[ "$tries" -lt 100 ] || break
+		sleep 0.1
+	done
+	write_instance_config "$instance_dir" "$(find_available_port)" "$initdb_args"
+	rmdir "$lock" 2> /dev/null || true
+}
+
+# Ends the command if the PostgreSQL of an instance is not built, or does not
+# run: after an upgrade of the system, a library it was built with may be gone.
+check_postgres_works() {
+	local bin="$INSTANCES_DIR/$1/install/bin" output
+	if [ ! -x "$bin/postgres" ]; then
+		die "PostgreSQL is not built in '$1'. Run 'pgdev setup $1' first."
+	fi
+	if ! output=$("$bin/postgres" --version 2>&1); then
+		die "The PostgreSQL of '$1' does not run, build it again: $output"
+	fi
+}
+
+# Succeeds if the server of the instance runs.
+is_running() {
+	local instance_dir="$INSTANCES_DIR/$1"
+	[ -x "$instance_dir/install/bin/pg_ctl" ] &&
+		"$instance_dir/install/bin/pg_ctl" -D "$instance_dir/data" status &> /dev/null
+}
+
+# Creates the cluster of an instance that has its port: initdb, then the
+# settings pgdev is responsible for.
+# Usage: create_cluster <instance_name> [initdb args]
+create_cluster() {
+	local instance_dir="$INSTANCES_DIR/$1" port
+	port=$(get_instance_config "$1" port)
+	shift
+
+	msg_info "Initializing database cluster..."
+	"$instance_dir/install/bin/initdb" -D "$instance_dir/data" --no-locale -E UTF8 "$@"
+
+	local postgresql_conf="$instance_dir/data/postgresql.conf"
+	echo "port = $port" >> "$postgresql_conf"
+
+	# The libraries that components need preloaded, each once
+	local preload_libs
+	preload_libs=$(sed -n 's/^requires_preload=//p' "$instance_dir/pgdev.manifest" 2> /dev/null | awk '!seen[$0]++' | paste -sd, - || true)
+	if [ -n "$preload_libs" ]; then
+		msg_info "Configuring shared_preload_libraries: $preload_libs"
+		echo "shared_preload_libraries = '$preload_libs'" >> "$postgresql_conf"
+	fi
+}
+
+# Quotes initdb arguments for pgdev.conf, so that 'eval' gives them back.
+quote_args() {
+	[ $# -eq 0 ] || printf '%q ' "$@"
+}
+
+# Lists the git checkouts in an instance's src directory.
+list_checkouts() {
+	local dir
+	for dir in "$1"/src/*/; do
+		if [ -e "${dir}.git" ]; then echo "${dir%/}"; fi
+	done
+}
+
+# Prints what a checkout holds that exists nowhere else: changed or new files,
+# and commits that no other branch, tag or remote has.
+unsaved_work() {
+	local dir=$1 files commits branch
+	files=$(git -C "$dir" status --porcelain 2> /dev/null | wc -l | tr -d ' ')
+	if [ "$files" -gt 0 ]; then
+		printf '\n  %s: %s changed or new files' "$dir" "$files"
+	fi
+	branch=$(git -C "$dir" symbolic-ref --quiet --short HEAD 2> /dev/null || true)
+	if [ -d "$dir/.git" ]; then
+		# A clone takes all its branches with it
+		commits=$(git -C "$dir" rev-list --count HEAD --branches --not --remotes --tags 2> /dev/null || echo 0)
+	else
+		commits=$(git -C "$dir" rev-list --count HEAD --not ${branch:+--exclude="$branch"} --branches --remotes --tags 2> /dev/null || echo 0)
+	fi
+	if [ "$commits" -gt 0 ]; then
+		printf '\n  %s: %s commits that are on no other branch' "$dir" "$commits"
+	fi
+}
+
+# Removes a git worktree from its repository, with the pgdev/* branch made for it.
+remove_worktree() {
+	local dir=$1 main_repo branch
+	main_repo=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2> /dev/null) || return 0
+	branch=$(git -C "$dir" symbolic-ref --quiet --short HEAD || true)
+	msg_info "Removing git worktree $dir..."
+	git --git-dir="$main_repo" worktree remove --force "$dir" || return 0
+	if [[ "$branch" == pgdev/* ]]; then
+		git --git-dir="$main_repo" branch -q -D "$branch" || true
+	fi
 }
 
 # Writes the resolved environment variables to an instance's pgdev.env file.
@@ -135,6 +254,7 @@ cmd_new() {
 	shift 2
 
 	# --- Validation ---
+	check_instance_name "$instance_name"
 	local instance_dir="$INSTANCES_DIR/$instance_name"
 	local template_dir="$CORE_DIR/templates/$template_name"
 
@@ -217,8 +337,7 @@ cmd_setup() {
 
 cmd_init() {
 	if [ $# -lt 1 ]; then
-		msg_error "Usage: pgdev init <instance_name> [-- <extra initdb args>]"
-		return 1
+		die "Usage: pgdev init <instance_name> [-- <extra initdb args>]"
 	fi
 	local instance_name=$1
 	shift
@@ -229,112 +348,58 @@ cmd_init() {
 	if [ "${1-}" = "--" ]; then
 		shift
 	fi
-	local -a extra_initdb_args=("$@")
 	check_instance_exists "$instance_name"
 	local instance_dir="$INSTANCES_DIR/$instance_name"
-	local install_dir="$instance_dir/install"
-	local data_dir="$instance_dir/data"
-
-	# --- 1. Initialize the Database Cluster ---
-	msg_info "Initializing database cluster..."
-	"$install_dir/bin/initdb" -D "$data_dir" --no-locale -E UTF8 "${extra_initdb_args[@]}"
-
-	# --- 2. Perform Runtime Configuration ---
-	msg_info "Performing runtime configuration..."
-	local port=$(find_available_port)
-	local postgresql_conf="$data_dir/postgresql.conf"
-	local manifest_file="$instance_dir/pgdev.manifest"
-
-	echo "port = $port" >> "$postgresql_conf"
-
-	# Find all unique libraries required for preloading from the manifest,
-	# format them into a single comma-separated string, and write to postgresql.conf.
-	if [ -f "$manifest_file" ]; then
-		# Make sure that we have at least one requires_preload= line in the manifest file
-		if grep -q '^requires_preload=' "$manifest_file"; then
-			local preload_libs=$(grep '^requires_preload=' "$manifest_file" | cut -d'=' -f2 | awk '!seen[$0]++' | paste -sd, -)
-			msg_info "Configuring shared_preload_libraries: $preload_libs"
-			echo "shared_preload_libraries = '$preload_libs'" >> "$postgresql_conf"
-		fi
+	check_postgres_works "$instance_name"
+	if [ -e "$instance_dir/data" ]; then
+		die "Instance '$instance_name' has a cluster already. 'pgdev reinit $instance_name' replaces it."
 	fi
 
-	# --- 3. Write the Final pgdev.conf ---
-	msg_info "Writing final instance configuration..."
-	local version_string
-	version_string=$("$install_dir/bin/pg_config" --version)
-	local pgdev_conf="$instance_dir/pgdev.conf"
-
-	echo "port=$port" > "$pgdev_conf"
-	echo "version=$version_string" >> "$pgdev_conf"
+	# One is left if an earlier initdb failed
+	rm -f "$instance_dir/pgdev.conf"
+	reserve_port "$instance_dir" "$(quote_args "$@")"
+	create_cluster "$instance_name" "$@"
 }
 
 cmd_reinit() {
 	# Instance name is optional (falls back to the active instance, like
-	# start/stop/restart/status). Anything after an optional literal '--' is
-	# passed straight through to initdb, the same as `pgdev init` -- without
-	# this, reiniting an encrypted instance would silently come back as a
-	# plain, unencrypted cluster.
-	local instance_name_arg="${1-}"
-	if [ "$instance_name_arg" = "--" ]; then
-		instance_name_arg=""
-	else
-		shift || true
-	fi
-	local instance_name
-	instance_name=$(get_instance_name "$instance_name_arg") || return 1
-	if [ "${1-}" = "--" ]; then
+	# start/stop/restart/status). Anything after a literal '--' is passed to
+	# initdb instead of the arguments the cluster was created with, which are
+	# used again otherwise: an encrypted instance stays encrypted.
+	local instance_name_arg=""
+	if [ $# -gt 0 ] && [ "$1" != "--" ]; then
+		instance_name_arg=$1
 		shift
 	fi
-	local -a extra_initdb_args=("$@")
+	# A new shell activates the default instance, so a program that leaves the
+	# name out would wipe that one without knowing.
+	if [ -z "$instance_name_arg" ] && [ ! -t 0 ]; then
+		die "'pgdev reinit' wipes a cluster: outside of a terminal, name the instance."
+	fi
+	local instance_name
+	instance_name=$(get_instance_name "$instance_name_arg")
 	local instance_dir="$INSTANCES_DIR/$instance_name"
-	local install_dir="$instance_dir/install"
-	local data_dir="$instance_dir/data"
 
-	# Read the existing port before destroying anything.
-	local port=$(get_instance_config "$instance_name" "port")
-
-	# --- 1. Stop the server if running ---
-	local pg_ctl="$install_dir/bin/pg_ctl"
-	if "$pg_ctl" -D "$data_dir" status &>/dev/null; then
-		msg_info "Stopping instance '$instance_name'..."
-		"$pg_ctl" -D "$data_dir" stop
+	# Read the existing configuration before destroying anything.
+	check_postgres_works "$instance_name"
+	local port initdb_args
+	port=$(get_instance_config "$instance_name" port)
+	initdb_args=$(get_instance_config "$instance_name" initdb_args)
+	if [ "${1-}" = "--" ]; then
+		shift
+		initdb_args=$(quote_args "$@")
+	elif [ $# -gt 0 ]; then
+		die "Usage: pgdev reinit [instance_name] [-- <extra initdb args>]"
 	fi
 
-	# --- 2. Remove the data directory ---
+	stop_instance "$instance_name"
 	msg_info "Removing data directory..."
-	rm -rf "$data_dir"
+	rm -rf "$instance_dir/data"
 
-	# --- 3. Re-initialize with the same port ---
-	msg_info "Initializing database cluster..."
-	"$install_dir/bin/initdb" -D "$data_dir" --no-locale -E UTF8 "${extra_initdb_args[@]}"
-
-	msg_info "Performing runtime configuration..."
-	local postgresql_conf="$data_dir/postgresql.conf"
-	local manifest_file="$instance_dir/pgdev.manifest"
-
-	echo "port = $port" >> "$postgresql_conf"
-
-	if [ -f "$manifest_file" ]; then
-		if grep -q '^requires_preload=' "$manifest_file"; then
-			local preload_libs=$(grep '^requires_preload=' "$manifest_file" | cut -d'=' -f2 | awk '!seen[$0]++' | paste -sd, -)
-			msg_info "Configuring shared_preload_libraries: $preload_libs"
-			echo "shared_preload_libraries = '$preload_libs'" >> "$postgresql_conf"
-		fi
-	fi
-
-	# --- 4. Update pgdev.conf (port stays the same, version may have changed) ---
-	local version_string
-	version_string=$("$install_dir/bin/pg_config" --version)
-	local pgdev_conf="$instance_dir/pgdev.conf"
-	echo "port=$port" > "$pgdev_conf"
-	echo "version=$version_string" >> "$pgdev_conf"
-
-	# --- 5. Start the server ---
-	local log_file="$instance_dir/postgresql.log"
-	msg_info "Starting instance '$instance_name' on port $port..."
-	"$pg_ctl" -D "$data_dir" -l "$log_file" start
-
-	msg_info "Instance '$instance_name' re-initialized and running on port $port."
+	# The port stays the same, the version may have changed.
+	write_instance_config "$instance_dir" "$port" "$initdb_args"
+	eval "create_cluster \"\$instance_name\" $initdb_args"
+	cmd_ctl start "$instance_name"
 }
 
 cmd_create() {
@@ -369,43 +434,63 @@ cmd_create() {
 	msg_info "Instance '$instance_name' created and running on port $port."
 }
 
+# Stops the server of an instance if it runs.
+stop_instance() {
+	if is_running "$1"; then
+		msg_info "Stopping instance '$1'..."
+		"$INSTANCES_DIR/$1/install/bin/pg_ctl" -D "$INSTANCES_DIR/$1/data" stop
+	fi
+}
+
 cmd_delete() {
-	if [ $# -ne 1 ]; then
-		msg_error "Usage: pgdev delete <instance_name>"
-		return 1
-	fi
-	local instance_name=$1
-	check_instance_exists "$instance_name"
-	local instance_dir="$INSTANCES_DIR/$instance_name"
+	local usage="Usage: pgdev delete [--force] <instance_name>..."
+	local force=no name
+	local -a names=()
+	for name in "$@"; do
+		case "$name" in
+			-f|--force) force=yes ;;
+			-*) die "$usage" ;;
+			*)
+				check_instance_exists "$name"
+				names+=("$name")
+				;;
+		esac
+	done
+	[ ${#names[@]} -gt 0 ] || die "$usage"
 
-	# --- 1. Stop the server if running ---
-	local pg_ctl="$instance_dir/install/bin/pg_ctl"
-	local data_dir="$instance_dir/data"
-	if [ -x "$pg_ctl" ] && "$pg_ctl" -D "$data_dir" status &>/dev/null; then
-		msg_info "Stopping instance '$instance_name'..."
-		"$pg_ctl" -D "$data_dir" stop
-	fi
-
-	# --- 2. Clean up git worktrees and pgdev branches ---
-	local src_dir="$instance_dir/src/postgresql"
-	if [ -d "$src_dir" ] && [ -f "$src_dir/.git" ]; then
-		# .git is a file (not a directory) in worktrees, pointing to the main repo
-		local main_repo
-		main_repo=$(git -C "$src_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
-		if [ -n "$main_repo" ]; then
-			main_repo="${main_repo%/.git}"
-			# Get the branch name before removing the worktree
-			local branch_name
-			branch_name=$(git -C "$src_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
-			msg_info "Removing git worktree from $main_repo..."
-			git -C "$main_repo" worktree remove --force "$src_dir"
-			# Delete the pgdev/* branch if it was created by us
-			if [[ "$branch_name" == pgdev/* ]]; then
-				msg_info "Deleting branch '$branch_name'..."
-				git -C "$main_repo" branch -D "$branch_name"
-			fi
+	# --- 1. Refuse to lose work, before any instance is touched ---
+	local dir unsaved=""
+	if [ "$force" = no ]; then
+		for name in "${names[@]}"; do
+			while IFS= read -r dir; do
+				[ -z "$dir" ] || unsaved+=$(unsaved_work "$dir")
+			done <<< "$(list_checkouts "$INSTANCES_DIR/$name")"
+		done
+		if [ -n "$unsaved" ]; then
+			msg_error "Nothing deleted, because this work exists only here:$unsaved"
+			die "Save it on another branch or remote, or use 'pgdev delete --force'."
 		fi
 	fi
+
+	for name in "${names[@]}"; do
+		delete_instance "$name"
+	done
+}
+
+delete_instance() {
+	local instance_name=$1
+	local instance_dir="$INSTANCES_DIR/$instance_name"
+
+	stop_instance "$instance_name"
+
+	# --- 2. Clean up git worktrees and pgdev branches ---
+	# In a worktree .git is a file, pointing to the main repository
+	local dir
+	while IFS= read -r dir; do
+		if [ -n "$dir" ] && [ -f "$dir/.git" ]; then
+			remove_worktree "$dir"
+		fi
+	done <<< "$(list_checkouts "$instance_dir")"
 
 	# --- 3. Warn if this is the default instance ---
 	local pgsql_symlink="$PGDEV_ROOT/pgsql"
@@ -628,8 +713,8 @@ cmd_help() {
 	printf "  %-46s %s\n" "new <name> <template_name>" "Scaffolds a new instance directory from a template."
 	printf "  %-46s %s\n" "setup <name>" "Runs configure and build for a scaffolded instance."
 	printf "  %-46s %s\n" "init <name> [-- initdb args]" "Initializes and configures the cluster for a new instance."
-	printf "  %-46s %s\n" "reinit [name] [-- initdb args]" "Wipes and re-initdb's an instance, keeping its port. Uses active one if name is omitted."
-	printf "  %-46s %s\n" "delete <name>" "Stops and completely removes an instance."
+	printf "  %-46s %s\n" "reinit [name] [-- initdb args]" "Wipes and re-initdb's an instance, keeping its port and initdb args."
+	printf "  %-46s %s\n" "delete [--force] <name>..." "Stops and completely removes instances. Refuses to lose unsaved work."
 	echo ""
 
 	echo "Daily Management:"
