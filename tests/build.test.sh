@@ -1,7 +1,7 @@
 # Build settings, component names, logs and the state of the components
 git init -q -b master "$root/src1"; echo 1 > "$root/src1/code"; git -C "$root/src1" add -A; git -C "$root/src1" commit -q -m first
 git clone -q "$root/src1" "$root/src2"
-t="$PGDEV_ROOT/.core/templates/ext"; mkdir "$t"
+t="$PGDEV_ROOT/templates/ext"; mkdir "$t"
 cat > "$t/02_ext.configure.sh" <<'EOS'
 #!/bin/bash
 echo "configured with ${EXT_SRC:-$HOME/none} and $EXT_MODE"

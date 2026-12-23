@@ -42,8 +42,7 @@ export PGDEV_ROOT="$root/pgdev"
 unset PGDEV_INSTANCE PGDATA PGPORT PGHOST PGDATABASE PG_VERSION PG_GIT_REF PG_GIT_REPO PG_BUILD_TYPE
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@localhost GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@localhost
 instances="$PGDEV_ROOT/instances"
-mkdir -p "$instances" "$PGDEV_ROOT/.core/templates"
-for d in bin lib blueprints; do ln -s "$repo/$d" "$PGDEV_ROOT/.core/$d"; done
+mkdir -p "$instances" "$PGDEV_ROOT/templates"
 
 cleanup() {
 	local i
@@ -70,7 +69,7 @@ lacks() { case "$out" in *"$2"*) fail "$1: '$2' in" "$out" ;; *) pass ;; esac; }
 is() { if [ "$2" = "$3" ]; then pass; else fail "$1: got '$2', not '$3'"; fi; }
 
 # A template with one component, "pg": an installed PostgreSQL that is copied
-template="$PGDEV_ROOT/.core/templates/pg"
+template="$PGDEV_ROOT/templates/pg"
 mkdir "$template"
 cat > "$template/01_pg.configure.sh" <<'EOS'
 #!/bin/bash

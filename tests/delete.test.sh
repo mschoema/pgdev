@@ -6,6 +6,8 @@ for name in "" . .. ../two one/../two -x "a b"; do
 	refuses "new '$name'" pgdev new "$name" pg
 done
 refuses "delete without a name" pgdev delete
+refuses "new with an unknown template" pgdev new three nosuch
+has "new with an unknown template" "base_git"
 refuses "delete of an unknown instance" pgdev delete one nosuch
 is "instances after refused deletes" "$(echo $(ls "$instances"))" "one two"
 succeeds "delete of two" pgdev delete one two

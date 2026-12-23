@@ -13,8 +13,16 @@ set -o pipefail
 # Define the root directory for all pgdev operations.
 # The user's instances and the tool's core files live here.
 PGDEV_ROOT="${PGDEV_ROOT:-$HOME/pgdev}"
-# Define the path to the tool's internal files.
-CORE_DIR="$PGDEV_ROOT/.core"
+# The tool's own files are next to this script, which links may lead to.
+script=${BASH_SOURCE[0]}
+while [ -L "$script" ]; do
+	link=$(readlink "$script")
+	case "$link" in
+		/*) script=$link ;;
+		*) script=$(dirname "$script")/$link ;;
+	esac
+done
+CORE_DIR=$(cd -P "$(dirname "$script")/.." && pwd)
 # Define the path where user-generated instances are stored.
 INSTANCES_DIR="$PGDEV_ROOT/instances"
 
@@ -507,7 +515,7 @@ run_logged() {
 # Shows the lines of a log that say what went wrong, or else its end.
 show_errors() {
 	local errors
-	errors=$(grep -nE 'error:|Error [0-9]+|ERROR|\*\*\* |undefined reference|FAILED|[Ff]atal|CMake Error|not found' "$1" | head -n 20 || true)
+	errors=$(grep -nE '^not ok|error:|Error [0-9]+|ERROR|\*\*\* |undefined reference|FAILED|[Ff]atal|CMake Error|not found' "$1" | head -n 20 || true)
 	if [ -n "$errors" ]; then
 		echo "$errors" | cut -c1-300
 		echo "..."
@@ -572,6 +580,10 @@ build_component() {
 # --- Command Functions ---
 # Each subcommand has its own dedicated function.
 
+list_templates() {
+	ls "$PGDEV_ROOT/templates" "$CORE_DIR/templates" 2> /dev/null | grep -v ':$' | sort -u | paste -sd ' ' -
+}
+
 cmd_new() {
 	# --- Argument Parsing ---
 	if [ $# -ne 2 ]; then
@@ -585,15 +597,16 @@ cmd_new() {
 	# --- Validation ---
 	check_instance_name "$instance_name"
 	local instance_dir="$INSTANCES_DIR/$instance_name"
-	local template_dir="$CORE_DIR/templates/$template_name"
+	# The user's own templates go before those of the tool
+	local template_dir="$PGDEV_ROOT/templates/$template_name"
+	[ -d "$template_dir" ] || template_dir="$CORE_DIR/templates/$template_name"
 
 	if [ -d "$instance_dir" ]; then
 		msg_error "Instance '$instance_name' already exists."
 		return 1
 	fi
-	if [ ! -d "$template_dir" ]; then
-		msg_error "Template '$template_name' not found in '$CORE_DIR/templates'."
-		return 1
+	if [ -z "$template_name" ] || [ ! -d "$template_dir" ]; then
+		die "Template '$template_name' not found. There are: $(list_templates)"
 	fi
 
 	# --- Scaffolding ---
@@ -1034,66 +1047,284 @@ cmd_conf() {
 	fi
 }
 
-cmd_list() {
-	# Check if any instances exist to provide a friendlier message if not.
-	if [ -z "$(ls -A "$INSTANCES_DIR")" ]; then
-		msg_info "No pgdev instances found."
+# Prints the state of an instance: running, stopped, no-cluster, not-built, or
+# broken if its PostgreSQL does not start, as when a system library is gone.
+instance_status() {
+	local instance_dir="$INSTANCES_DIR/$1"
+	if [ ! -x "$instance_dir/install/bin/postgres" ]; then
+		echo not-built
+	elif ! "$instance_dir/install/bin/postgres" --version > /dev/null 2>&1; then
+		echo broken
+	elif [ ! -f "$instance_dir/data/PG_VERSION" ]; then
+		echo no-cluster
+	elif is_running "$1"; then
+		echo running
+	else
+		echo stopped
+	fi
+}
+
+# Prints the version of the PostgreSQL that is installed in an instance.
+instance_version() {
+	"$INSTANCES_DIR/$1/install/bin/pg_config" --version 2> /dev/null ||
+		sed -n 's/^version=//p' "$INSTANCES_DIR/$1/pgdev.conf" 2> /dev/null || true
+}
+
+default_instance() {
+	if [ -L "$PGDEV_ROOT/pgsql" ]; then basename "$(readlink "$PGDEV_ROOT/pgsql")"; fi
+}
+
+# Prints a string for JSON, or null if it is empty.
+json_string() {
+	local value=$1
+	if [ -z "$value" ]; then
+		printf null
 		return 0
 	fi
+	value=${value//\\/\\\\}
+	value=${value//\"/\\\"}
+	value=${value//$'\t'/\\t}
+	value=${value//$'\n'/\\n}
+	printf '"%s"' "$value"
+}
 
-	# Determine the default instance once before the loop.
-	local default_instance_name=""
-	local pgsql_symlink="$HOME/pgdev/pgsql"
-	if [[ -L "$pgsql_symlink" ]]; then
-		# Safely resolve the symlink and get the base directory name.
-		default_instance_name=$(basename "$(readlink "$pgsql_symlink")")
+cmd_list() {
+	local json=no name status port pid version default separator=""
+	case "${1-}" in
+		"") ;;
+		--json) json=yes ;;
+		*) die "$(command_usage list)" ;;
+	esac
+	default=$(default_instance)
+	if [ "$json" = yes ]; then
+		printf '['
+	else
+		printf '%-26s %-11s %-6s %-8s %s\n' INSTANCE STATUS PORT PID VERSION
+	fi
+	local instance_dir
+	for instance_dir in "$INSTANCES_DIR"/*/; do
+		[ -d "$instance_dir" ] || continue
+		name=$(basename "$instance_dir")
+		status=$(instance_status "$name")
+		port=$(sed -n 's/^port=//p' "$instance_dir/pgdev.conf" 2> /dev/null || true)
+		pid=""
+		[ "$status" != running ] || pid=$(head -n 1 "$instance_dir/data/postmaster.pid")
+		version=$(instance_version "$name")
+		if [ "$json" = yes ]; then
+			printf '%s\n  {"name": %s, "status": "%s", "port": %s, "pid": %s, "version": %s, "default": %s}' \
+				"$separator" "$(json_string "$name")" "$status" "${port:-null}" "${pid:-null}" "$(json_string "$version")" \
+				"$([ "$name" = "$default" ] && echo true || echo false)"
+			separator=,
+		else
+			[ "$name" != "$default" ] || name="$name *"
+			printf '%-26s %-11s %-6s %-8s %s\n' "$name" "$status" "${port:--}" "${pid:--}" "${version#PostgreSQL }"
+		fi
+	done
+	if [ "$json" = yes ]; then
+		printf '\n]\n'
+	elif [ -n "$default" ]; then
+		printf '\n* the default instance, which new shells activate\n'
+	fi
+}
+
+# Compares what was built with the source as it is now: yes, no, or nothing if
+# that is not known.
+is_up_to_date() {
+	local dir=$3
+	if [ -z "$(get_state "$1" "$2" built_at)" ] || [ ! -e "$dir/.git" ]; then
+		return 0
+	fi
+	if [ "$(get_state "$1" "$2" built_commit)" = "$(source_commit "$dir")" ] &&
+		[ "$(get_state "$1" "$2" built_changes)" = "$(source_changes "$dir")" ]; then
+		echo yes
+	else
+		echo no
+	fi
+}
+
+cmd_info() {
+	local json=no instance_name="" arg
+	for arg in "$@"; do
+		case "$arg" in
+			--json) json=yes ;;
+			-*) die "$(command_usage info)" ;;
+			*) instance_name=$arg ;;
+		esac
+	done
+	instance_name=$(get_instance_name "$instance_name")
+	local instance_dir="$INSTANCES_DIR/$instance_name"
+	local status port pid="" version size config assertions=no llvm=no openssl=no
+	status=$(instance_status "$instance_name")
+	port=$(sed -n 's/^port=//p' "$instance_dir/pgdev.conf" 2> /dev/null || true)
+	[ "$status" != running ] || pid=$(head -n 1 "$instance_dir/data/postmaster.pid")
+	version=$(instance_version "$instance_name")
+	size=$(du -sm "$instance_dir" 2> /dev/null | cut -f1)
+	for config in "$instance_dir"/install/include/postgresql/server/pg_config.h "$instance_dir"/install/include/server/pg_config.h; do
+		if [ -f "$config" ]; then
+			if grep -q '^#define USE_ASSERT_CHECKING 1' "$config"; then assertions=yes; fi
+			if grep -q '^#define USE_LLVM 1' "$config"; then llvm=yes; fi
+			if grep -q '^#define USE_OPENSSL 1' "$config"; then openssl=yes; fi
+		fi
+	done
+
+	if [ "$json" = yes ]; then
+		local true_yes='s/^yes$/true/; s/^no$/false/; s/^$/null/'
+		printf '{\n  "name": %s, "status": "%s", "port": %s, "pid": %s, "version": %s,\n' \
+			"$(json_string "$instance_name")" "$status" "${port:-null}" "${pid:-null}" "$(json_string "$version")"
+		printf '  "assertions": %s, "llvm": %s, "openssl": %s, "size_mb": %s,\n' \
+			"$(sed "$true_yes" <<< "$assertions")" "$(sed "$true_yes" <<< "$llvm")" "$(sed "$true_yes" <<< "$openssl")" "${size:-null}"
+		printf '  "directory": %s,\n  "bin": %s,\n  "data": %s,\n  "log": %s,\n  "settings": {' \
+			"$(json_string "$instance_dir")" "$(json_string "$instance_dir/install/bin")" \
+			"$(json_string "$instance_dir/data")" "$(json_string "$instance_dir/postgresql.log")"
+	else
+		echo "Instance     $instance_name$([ "$instance_name" != "$(default_instance)" ] || echo ' (the default)')"
+		echo "Status       $status${pid:+ (PID $pid)}${port:+, port $port}"
+		if [ "$status" = broken ]; then
+			echo "             $("$instance_dir/install/bin/postgres" --version 2>&1 | head -n 1 || true)"
+		fi
+		echo "Version      ${version:-none} (assertions: $assertions, LLVM: $llvm, OpenSSL: $openssl)"
+		echo "Directory    $instance_dir ($size MB)"
+		echo "             with: $(cd "$instance_dir" && ls -d install/bin data server.conf postgresql.log pgdev.env logs test-runs 2> /dev/null | tr '\n' ' ')"
+		echo "Settings     (pgdev.env)"
 	fi
 
-	# Print a formatted header for the table.
-	echo ""
-	printf "%-25s %-10s %-8s %-8s %-s\n" "INSTANCE" "STATUS" "PORT" "PID" "VERSION"
-	printf -- '-%.0s' {1..80} # Prints a horizontal line
-	echo ""
+	# The settings, with their values as a build would see them now
+	local name separator="" values
+	# shellcheck disable=SC2016
+	values=$(env -i HOME="$HOME" PATH="$PATH" bash -c \
+		'[ ! -f "$1" ] || { set -a; . "$1"; }; shift; for v; do printf "%s=%s\n" "$v" "${!v-}"; done' _ \
+		"$instance_dir/pgdev.env" $(env_file_variables "$instance_dir/pgdev.env"))
+	while IFS= read -r arg; do
+		[ -n "$arg" ] || continue
+		if [ "$json" = yes ]; then
+			printf '%s\n    "%s": %s' "$separator" "${arg%%=*}" "$(json_string "${arg#*=}")"
+			separator=,
+		else
+			echo "  $arg"
+		fi
+	done <<< "$values"
 
-	# Loop through each directory in the INSTANCES_DIR.
-	for instance_dir in "$INSTANCES_DIR"/*; do
-		# Skip if it's not a directory (e.g., a file was placed here).
-		if [[ ! -d "$instance_dir" ]]; then
+	# The components: which code is installed, and is it that of the source now
+	local component dir branch commit built_at built_commit built_changes up_to_date
+	[ "$json" = yes ] && printf '\n  },\n  "components": [' || echo "Components"
+	separator=""
+	for component in $(list_components "$instance_name"); do
+		name=$(component_name "$component")
+		dir=$(component_source "$instance_name" "$name")
+		commit=$(source_commit "$dir")
+		branch=""
+		[ -z "$commit" ] || branch=$(git -C "$dir" symbolic-ref --quiet --short HEAD || true)
+		built_at=$(get_state "$instance_name" "$name" built_at)
+		built_commit=$(get_state "$instance_name" "$name" built_commit)
+		built_changes=$(get_state "$instance_name" "$name" built_changes)
+		up_to_date=$(is_up_to_date "$instance_name" "$name" "$dir")
+		if [ "$json" = yes ]; then
+			printf '%s\n    {"name": "%s", "source": %s, "branch": %s, "commit": %s,\n' \
+				"$separator" "$name" "$(json_string "$dir")" "$(json_string "$branch")" "$(json_string "$commit")"
+			printf '     "built_at": %s, "built_commit": %s, "built_with_changes": %s, "up_to_date": %s}' \
+				"$(json_string "$built_at")" "$(json_string "$built_commit")" \
+				"$([ -n "$built_changes" ] && echo true || echo false)" "$(sed "$true_yes" <<< "$up_to_date")"
+			separator=,
 			continue
 		fi
-
-		local instance_name=$(basename "$instance_dir")
-		local conf_file="$instance_dir/pgdev.conf"
-
-		# Skip if the instance is not fully configured.
-		if [[ ! -f "$conf_file" ]]; then
-			continue
+		printf '  %-12s %s\n' "$name" "${dir:-(source not known)}${branch:+ [$branch]}${commit:+ ${commit:0:10}}"
+		if [ -n "$built_at" ]; then
+			printf '  %-12s built %s%s%s\n' "" "$built_at" "${built_commit:+ from ${built_commit:0:10}}" "${built_changes:+ with uncommitted changes}"
+			[ "$up_to_date" != no ] || printf '  %-12s NOT UP TO DATE: the source has changed since then\n' ""
+		elif [ -n "$(get_state "$instance_name" "$name" configured_at)" ]; then
+			printf '  %-12s not built since it was configured\n' ""
+		else
+			printf '  %-12s built before pgdev kept the commit: not known which\n' ""
 		fi
-
-		# Read configuration details from the instance's pgdev.conf file.
-		local port=$(grep '^port=' "$conf_file" | cut -d'=' -f2)
-		local version=$(grep '^version=' "$conf_file" | cut -d'=' -f2)
-		local data_dir="$instance_dir/data"
-		local pg_ctl="$instance_dir/install/bin/pg_ctl"
-
-		# Check the instance's status and get the PID if running.
-		local status="STOPPED"
-		local pid="-"
-		if "$pg_ctl" -D "$data_dir" status &>/dev/null; then
-			status="RUNNING"
-			pid=$(head -n 1 "$data_dir/postmaster.pid")
-		fi
-
-		# Prepare the display name, adding a '*' if it's the default.
-		local display_name="$instance_name"
-		if [[ "$instance_name" == "$default_instance_name" ]]; then
-			display_name="* $instance_name"
-		fi
-
-		# Print the formatted row with all the instance's details.
-		printf "%-25s %-10s %-8s %-8s %-s\n" "$display_name" "$status" "$port" "$pid" "$version"
 	done
-	echo ""
+	[ "$json" = no ] || printf '\n  ]\n}\n'
+}
+
+# Copies a file or directory, sharing the blocks where the file system can.
+copy_tree() {
+	cp -a --reflink=auto "$1" "$2"
+}
+
+cmd_clone() {
+	local with_data=no arg
+	local -a names=()
+	for arg in "$@"; do
+		case "$arg" in
+			--with-data) with_data=yes ;;
+			-*) die "$(command_usage clone)" ;;
+			*) names+=("$arg") ;;
+		esac
+	done
+	[ ${#names[@]} -eq 2 ] || die "$(command_usage clone)"
+	local source=${names[0]} new=${names[1]}
+	check_instance_exists "$source"
+	check_instance_name "$new"
+	local source_dir="$INSTANCES_DIR/$source" new_dir="$INSTANCES_DIR/$new"
+	[ ! -e "$new_dir" ] || die "Instance '$new' already exists."
+	check_postgres_works "$source"
+	if [ "$(uname)" != Linux ] || ! command -v python3 > /dev/null; then
+		die "clone needs Linux and python3: it changes the library paths in the binaries. Create a new instance instead."
+	fi
+	if [ "$with_data" = yes ] && [ ! -f "$source_dir/data/PG_VERSION" ]; then
+		die "Instance '$source' has no cluster to copy. Leave out --with-data."
+	fi
+
+	# --- 1. Scripts, settings and what is installed ---
+	msg_info "Copying '$source' to '$new'..."
+	mkdir "$new_dir"
+	# An unfinished copy is of no use
+	# shellcheck disable=SC2064
+	trap "rm -rf '$new_dir'" EXIT
+	local file dir name line
+	for file in "$source_dir"/*.sh "$source_dir"/pgdev.env "$source_dir"/pgdev.manifest "$source_dir"/server.conf; do
+		[ ! -f "$file" ] || copy_tree "$file" "$new_dir/"
+	done
+	# install, and any other prefix that a component installed something in
+	local -a copied=()
+	for dir in "$source_dir"/*/; do
+		name=$(basename "$dir")
+		case "$name" in
+			src|data|logs|state|test-runs|build*) continue ;;
+		esac
+		if [ "$name" = install ] || [ -d "$dir/lib" ] || [ -d "$dir/lib64" ]; then
+			copy_tree "$source_dir/$name" "$new_dir/$name"
+			copied+=("$new_dir/$name")
+		fi
+	done
+	python3 -I "$CORE_DIR/lib/relocate.py" "$source_dir" "$new_dir" "${copied[@]}" ||
+		die "Could not make the copy independent of '$source'."
+
+	# --- 2. What was built, for 'pgdev info'. The build trees are not copied, so
+	# a component is configured when it is built the next time. ---
+	for name in $(list_components "$source"); do
+		name=$(component_name "$name")
+		set_state "$new" "$name" source "$(component_source "$source" "$name")"
+		for line in built_at built_commit built_changes; do
+			set_state "$new" "$name" "$line" "$(get_state "$source" "$name" "$line")"
+		done
+	done
+
+	# --- 3. The cluster ---
+	local initdb_args=""
+	[ ! -f "$source_dir/pgdev.conf" ] || initdb_args=$(get_instance_config "$source" initdb_args)
+	reserve_port "$new_dir" "$initdb_args"
+	if [ "$with_data" = yes ]; then
+		msg_info "Copying the data of '$source'..."
+		if is_running "$source"; then
+			(use_instance "$source" && pg_basebackup -D "$new_dir/data" -c fast -X stream)
+		else
+			copy_tree "$source_dir/data" "$new_dir/data"
+			rm -f "$new_dir/data/postmaster.pid" "$new_dir/data/postmaster.opts"
+		fi
+		set_server_setting "$new" port "$(get_instance_config "$new" port)"
+		include_server_conf "$new"
+	else
+		eval "create_cluster \"\$new\" $initdb_args" > "$new_dir/initdb.log" 2>&1 || { cat "$new_dir/initdb.log" >&2; die "initdb failed."; }
+		rm "$new_dir/initdb.log"
+	fi
+	trap - EXIT
+	start_instance "$new"
+	msg_info "'$new' is independent of '$source'. 'pgdev build $new <component>' configures and builds in it."
 }
 
 cmd_switch() {
@@ -1162,16 +1393,69 @@ cmd_components() {
 	fi
 }
 
-# Usage: cmd_test <instance_name> <component>
+# Runs the tests of a component. Everything they write goes in a directory of
+# its own, test-runs/<run>.
 cmd_test() {
-	[ $# -eq 2 ] || die "$(command_usage test)"
-	check_instance_exists "$1"
-	local component
-	component=$(find_component "$1" "$2")
-	local script="$INSTANCES_DIR/$1/$component.test.sh"
-	[ -f "$script" ] || die "Component '$2' of '$1' has no test script: $script"
-	prepare_build "$1"
-	bash "$script"
+	local instance_name="" component="" run="" script
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--)
+				shift
+				break
+				;;
+			--name)
+				run=${2-}
+				check_instance_name "$run"
+				shift 2
+				continue
+				;;
+		esac
+		parse_build_option "$@" || die "$(command_usage test)"
+		if [ "$SHIFT" -eq 0 ]; then
+			if [ -z "$instance_name" ]; then
+				instance_name=$1
+				check_instance_exists "$instance_name"
+			elif [ -z "$component" ]; then
+				component=$(find_component "$instance_name" "$1")
+			else
+				die "$(command_usage test)"
+			fi
+			SHIFT=1
+		fi
+		shift "$SHIFT"
+	done
+	[ -n "$component" ] || die "$(command_usage test)"
+
+	# An instance made before there was a test script uses that of pgdev
+	local instance_dir="$INSTANCES_DIR/$instance_name" name
+	name=$(component_name "$component")
+	script="$instance_dir/$component.test.sh"
+	[ -f "$script" ] || script="$CORE_DIR/blueprints/$name.test.sh"
+	[ -f "$script" ] || die "There are no tests for '$name': no $instance_dir/$component.test.sh."
+	mkdir -p "$instance_dir/test-runs"
+	if [ -n "$run" ]; then
+		mkdir "$instance_dir/test-runs/$run" 2> /dev/null || die "There is a test run '$run' already: $instance_dir/test-runs/$run"
+	else
+		local number=1
+		until mkdir "$instance_dir/test-runs/$name-$number" 2> /dev/null; do number=$((number + 1)); done
+		run="$name-$number"
+	fi
+	export PGDEV_TEST_DIR="$instance_dir/test-runs/$run"
+
+	prepare_build "$instance_name"
+	if [ "$(is_up_to_date "$instance_name" "$name" "$(component_source "$instance_name" "$name")")" = no ]; then
+		msg_info "NOTE: the source of $name changed since it was built. The tests use what is installed: 'pgdev build $instance_name $name'."
+	fi
+	if [ -f "$instance_dir/pgdev.conf" ]; then use_instance "$instance_name"; fi
+
+	local status=0 log="$PGDEV_TEST_DIR/output.log" results
+	cd "$PGDEV_TEST_DIR"
+	run_logged "Testing $name" "$log" "$script" "$@" || status=1
+	if grep -qE '^(ok|not ok) ' "$log"; then
+		results="$(grep -cE '^ok ' "$log" || true) ok, $(grep -cE '^not ok ' "$log" || true) not ok"
+		msg_info "$results"
+	fi
+	return "$status"
 }
 
 # The commands, as "group|command and arguments|description". Both 'pgdev help'
@@ -1183,8 +1467,10 @@ command_table() {
 	Create|setup <name> [options]|Configures and builds all components.
 	Create|init <name> [-- initdb args]|Creates the cluster and chooses a port.
 	Create|reinit [name] [-- initdb args]|Wipes the cluster and creates it again: same port, settings and initdb args.
+	Create|clone <name> <new> [--with-data]|Copies an instance, in seconds. It gets its own port, and an empty cluster unless --with-data.
 	Create|delete [--force] <name>...|Stops and removes instances. Refuses if a source tree has unsaved work.
-	Use|list|Lists the instances with their status, port and version.
+	Use|list [--json]|Lists the instances with their status, port and version.
+	Use|info [name] [--json]|Shows paths, build settings, and which code each component was built from.
 	Use|start [name]|Starts the server.
 	Use|stop [name]|Stops the server.
 	Use|restart [name]|Restarts the server.
@@ -1198,7 +1484,7 @@ command_table() {
 	Shell|default <name>|Makes an instance the one that new shells activate.
 	Build|configure <name> [component...] [options]|Gets the source of components and configures them. All without a component.
 	Build|build <name> [component...] [options]|Compiles and installs components. Configures them first if a setting changed.
-	Build|test <name> <component>|Runs the tests of one component.
+	Build|test <name> <component> [--name run] [options] [-- args]|Runs the tests of a component. The results go in test-runs/<run>.
 	EOF
 }
 
@@ -1212,6 +1498,7 @@ cmd_help() {
 	echo "Usage: pgdev <command> [arguments]"
 	command_table | awk -F'|' '
 		$1 != group {group = $1; print "\n" group ":"}
+		length($2) > 44 {printf "  %s\n  %44s %s\n", $2, "", $3; next}
 		{printf "  %-44s %s\n", $2, $3}'
 	echo ""
 	echo "Options of setup, configure, build and test:"
@@ -1223,7 +1510,7 @@ cmd_help() {
 	echo "  PG_VERSION=17 pgdev create pg17 base"
 	echo ""
 	echo "Where [name] is left out, the active instance is meant${PGDEV_INSTANCE:+: $PGDEV_INSTANCE}."
-	echo "Templates: $(ls "$CORE_DIR/templates" 2> /dev/null | tr '\n' ' ')"
+	echo "Templates: $(list_templates)"
 	echo "Instances are in $INSTANCES_DIR."
 }
 
@@ -1264,6 +1551,9 @@ main() {
 		# Daily Management
 		list|ls)
 			cmd_list "$@"
+			;;
+		info|clone)
+			"cmd_$command" "$@"
 			;;
 		start|stop|restart|status)
 			cmd_ctl "$command" "$@"
