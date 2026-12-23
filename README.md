@@ -184,7 +184,7 @@ eval "$(pgdev env pg18)"
 ### Daily Management
 
   * **`pgdev list [--json]`**: Lists the instances with their status, port and version. `broken` means that PostgreSQL does not run any more, usually because an upgrade of the system removed a library.
-  * **`pgdev info [name] [--json]`**: Shows the paths, the settings and, for each component, its source, the commit that is installed, and whether the source has changed since.
+  * **`pgdev info [name] [--json]`**: Shows the paths, the settings and, for each component, its source, the commit that is installed, and whether the source has changed since, or something was installed without `pgdev build`.
   * **`pgdev start|stop|restart|status [name]`**
   * **`pgdev psql [name] [psql args]`**: Runs `psql`, on the database `postgres` unless one is given.
   * **`pgdev exec <name> <command>`**: Runs any command with the `PATH`, `PGPORT`, `PGDATA`, `PGHOST` and `PG_CONFIG` of an instance.

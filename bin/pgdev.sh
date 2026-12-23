@@ -716,6 +716,47 @@ clean_component() {
 	fi
 }
 
+# state/files/<component> lists the files of install/ that the builds of a
+# component wrote. Its own time is that of the last build, so a file of the list
+# that changed later was installed by something else, such as 'make install' by
+# hand, and pgdev does not know which code it is.
+
+# Adds the files that a build wrote since it started to the list.
+# Usage: record_installed <instance> <component> <file made at the start> <log>
+record_installed() {
+	local install="$INSTANCES_DIR/$1/install" list="$INSTANCES_DIR/$1/state/files/$2" written other
+	[ -d "$install" ] || return 0
+	mkdir -p "${list%/*}"
+	# cmake leaves a file alone that is the same already, and says so
+	written=$({
+		(cd "$install" && find . -type f -cnewer "$3" | sed 's#^\./##')
+		awk -v start="-- Up-to-date: $install/" 'index($0, start) == 1 {print substr($0, length(start) + 1)}' "$4"
+	} | sort -u)
+	{
+		cat "$list" 2> /dev/null || true
+		echo "$written"
+	} | sed '/^$/d' | sort -u > "$list.new"
+	mv "$list.new" "$list"
+	[ -n "$written" ] || return 0
+	# A file is of the component that wrote it last
+	for other in "$INSTANCES_DIR/$1"/state/files/*; do
+		if [ "$other" != "$list" ] && grep -qxF -e "$written" "$other"; then
+			grep -vxF -e "$written" "$other" > "$other.new" || true
+			touch -r "$other" "$other.new"
+			mv "$other.new" "$other"
+		fi
+	done
+}
+
+# Lists the files of a component that were installed after its last build.
+installed_by_hand() {
+	local instance_dir="$INSTANCES_DIR/$1" list="$INSTANCES_DIR/$1/state/files/$2"
+	if [ -s "$list" ] && [ -d "$instance_dir/install" ]; then
+		# The time of change, as an installed file can have an old time of its own
+		(cd "$instance_dir/install" && find . -type f -cnewer "$list") | sed 's#^\./##' | grep -xF -f "$list" || true
+	fi
+}
+
 # Builds and installs a component, and keeps which code it was.
 build_component() {
 	local instance_name=$1 name=$2 why script dir commit changes
@@ -732,7 +773,22 @@ build_component() {
 	dir=$(component_source "$instance_name" "$name")
 	commit=$(source_commit "$dir")
 	changes=$(source_changes "$dir")
-	run_logged "Building $name" "$instance_dir/logs/$name.build.log" "$script" || return 1
+	local start="$instance_dir/state/build-start" log="$instance_dir/logs/$name.build.log"
+	mkdir -p "$instance_dir/state"
+	: > "$start"
+	if ! run_logged "Building $name" "$log" "$script"; then
+		# It may have installed a part, which is then of no commit
+		if [ -d "$instance_dir/install" ] && [ -n "$(find "$instance_dir/install" -type f -cnewer "$start" | head -n 1)" ]; then
+			for commit in built_at built_commit built_changes; do
+				set_state "$instance_name" "$name" "$commit" ""
+			done
+			record_installed "$instance_name" "$name" "$start" "$log"
+		fi
+		rm -f "$start"
+		return 1
+	fi
+	record_installed "$instance_name" "$name" "$start" "$log"
+	rm -f "$start"
 	set_state "$instance_name" "$name" built_at "$(date '+%Y-%m-%d %H:%M:%S')"
 	set_state "$instance_name" "$name" built_commit "$commit"
 	set_state "$instance_name" "$name" built_changes "$changes"
@@ -1296,7 +1352,7 @@ cmd_list() {
 # that is not known.
 is_up_to_date() {
 	local dir=$3
-	if [ -z "$(get_state "$1" "$2" built_at)" ] || [ ! -e "$dir/.git" ]; then
+	if [ -z "$(get_state "$1" "$2" built_at)" ] || [ ! -e "$dir/.git" ] || [ -n "$(installed_by_hand "$1" "$2")" ]; then
 		return 0
 	fi
 	if [ "$(get_state "$1" "$2" built_commit)" = "$(source_commit "$dir")" ] &&
@@ -1368,7 +1424,7 @@ cmd_info() {
 	done <<< "$values"
 
 	# The components: which code is installed, and is it that of the source now
-	local dir branch commit built_at built_commit built_changes up_to_date step own
+	local dir branch commit built_at built_commit built_changes up_to_date step own by_hand
 	[ "$json" = yes ] && printf '\n  },\n  "components": [' || echo "Components"
 	separator=""
 	for name in $(list_components "$instance_name"); do
@@ -1383,14 +1439,16 @@ cmd_info() {
 		built_at=$(get_state "$instance_name" "$name" built_at)
 		built_commit=$(get_state "$instance_name" "$name" built_commit)
 		built_changes=$(get_state "$instance_name" "$name" built_changes)
+		by_hand=$(installed_by_hand "$instance_name" "$name")
 		up_to_date=$(is_up_to_date "$instance_name" "$name" "$dir")
 		if [ "$json" = yes ]; then
 			printf '%s\n    {"name": "%s", "source": %s, "branch": %s, "commit": %s,\n' \
 				"$separator" "$name" "$(json_string "$dir")" "$(json_string "$branch")" "$(json_string "$commit")"
 			printf '     "own_scripts": [%s],\n' "$(sed 's/^ //; s/ /", "/g; s/..*/"&"/' <<< "$own")"
-			printf '     "built_at": %s, "built_commit": %s, "built_with_changes": %s, "up_to_date": %s}' \
+			printf '     "built_at": %s, "built_commit": %s, "built_with_changes": %s, "up_to_date": %s, "installed_by_hand": %s}' \
 				"$(json_string "$built_at")" "$(json_string "$built_commit")" \
-				"$([ -n "$built_changes" ] && echo true || echo false)" "$(sed "$true_yes" <<< "$up_to_date")"
+				"$([ -n "$built_changes" ] && echo true || echo false)" "$(sed "$true_yes" <<< "$up_to_date")" \
+				"$([ ! -s "$instance_dir/state/files/$name" ] && echo null || { [ -n "$by_hand" ] && echo true || echo false; })"
 			separator=,
 			continue
 		fi
@@ -1399,8 +1457,12 @@ cmd_info() {
 		if [ -n "$built_at" ]; then
 			printf '  %-12s built %s%s%s\n' "" "$built_at" "${built_commit:+ from ${built_commit:0:10}}" "${built_changes:+ with uncommitted changes}"
 			[ "$up_to_date" != no ] || printf '  %-12s NOT UP TO DATE: the source has changed since then\n' ""
+			if [ -n "$by_hand" ]; then
+				printf '  %-12s INSTALLED BY HAND since then: %s, not known from which code\n' "" \
+					"$(wc -l <<< "$by_hand" | tr -d ' ') files, such as $({ grep -E '\.(so|dylib)$' <<< "$by_hand" || echo "$by_hand"; } | head -n 1)"
+			fi
 		elif [ -n "$(get_state "$instance_name" "$name" configured_at)" ]; then
-			printf '  %-12s not built since it was configured\n' ""
+			printf '  %-12s no build that finished since it was configured\n' ""
 		else
 			printf '  %-12s not built, or before pgdev kept the commit\n' ""
 		fi
@@ -1467,9 +1529,15 @@ cmd_clone() {
 	for name in $(list_components "$source"); do
 		set_state "$new" "$name" configure needed
 		set_state "$new" "$name" source "$(component_source "$source" "$name")"
+		# What was installed by hand is as unknown in the copy
+		[ -z "$(installed_by_hand "$source" "$name")" ] || continue
 		for line in built_at built_commit built_changes; do
 			set_state "$new" "$name" "$line" "$(get_state "$source" "$name" "$line")"
 		done
+		if [ -f "$source_dir/state/files/$name" ]; then
+			mkdir -p "$new_dir/state/files"
+			cp "$source_dir/state/files/$name" "$new_dir/state/files/$name"
+		fi
 	done
 
 	# --- 3. The cluster ---
@@ -1766,7 +1834,9 @@ cmd_test() {
 
 	# Several tests can run at once, and only a build changes the settings
 	prepare_build "$instance_name" keep
-	if [ "$(is_up_to_date "$instance_name" "$name" "$(component_source "$instance_name" "$name")")" = no ]; then
+	if [ -n "$(installed_by_hand "$instance_name" "$name")" ]; then
+		msg_info "NOTE: $name was installed by hand after its last build. The tests use that, not what 'pgdev build' made."
+	elif [ "$(is_up_to_date "$instance_name" "$name" "$(component_source "$instance_name" "$name")")" = no ]; then
 		msg_info "NOTE: the source of $name changed since it was built. The tests use what is installed: 'pgdev build $instance_name $name'."
 	fi
 	if [ -f "$instance_dir/pgdev.conf" ]; then use_instance "$instance_name"; fi

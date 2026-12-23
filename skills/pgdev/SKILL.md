@@ -53,7 +53,8 @@ module) and `mobilitydb_mest` (that, with mest and assertions).
    `pgdev test` warns about it. A running server needs a restart to load a new library
    that is preloaded.
 3. **Do not `cd` into an instance and run make or the scripts by hand.** pgdev then does not
-   know what was built, and the settings are missing.
+   know what was built, and the settings are missing. `INSTALLED BY HAND` in `pgdev info` means
+   that someone did: nobody knows which code that component is, until the next `pgdev build`.
 4. **Settings stay.** A variable given to `new`, `setup`, `configure` or `build` is saved in
    `pgdev.env`, and the next command uses it again. A `[WARNING]` that a variable is not a
    setting or does nothing means that the build is not what you wanted. Do not export such variables: they
