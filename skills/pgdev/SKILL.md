@@ -54,7 +54,8 @@ module) and `mobilitydb_mest` (that, with mest and assertions).
 3. **Do not `cd` into an instance and run make or the scripts by hand.** pgdev then does not
    know what was built, and the settings are missing.
 4. **Settings stay.** A variable given to `new`, `setup`, `configure` or `build` is saved in
-   `pgdev.env`, and the next command uses it again. Do not export such variables: they
+   `pgdev.env`, and the next command uses it again. A `[WARNING]` that a variable is not a
+   setting or does nothing means that the build is not what you wanted. Do not export such variables: they
    would change the next instance too.
 5. **Everything goes in the instance**: tests in `test-runs/<run>`, build logs in `logs/`.
    Not in /tmp, which can be in memory.
@@ -85,8 +86,8 @@ versions, do the same with a clone of an instance of each, at the same time, wit
 
 ## Changing how something is built
 
-First look for a setting: the comment at the top of
-`~/pgdev/.core/blueprints/<component>.configure.sh` lists them, and most have one for more
+First look for a setting: `pgdev settings <name> [component]` lists them with their values and
+meaning (`--template <template>` before there is an instance). Most components have one for more
 arguments, such as `PG_CONFIGURE_ARGS="--with-llvm"` or `MOBILITYDB_CMAKE_ARGS=-DALL=ON`.
 
 If there is none, give the instance a script of its own with

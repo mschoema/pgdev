@@ -10,6 +10,7 @@
 . "$PGDEV_LIB"
 
 src_dir="$PGDEV_SRC_DIR/postgis"
+check_choice POSTGIS_SOURCE_METHOD "${POSTGIS_SOURCE_METHOD:-tarball}" tarball worktree clone
 case "${POSTGIS_SOURCE_METHOD:-tarball}" in
 	tarball)
 		version="${POSTGIS_VERSION:-3.6}"
@@ -29,7 +30,6 @@ case "${POSTGIS_SOURCE_METHOD:-tarball}" in
 		get_git "$POSTGIS_SOURCE_METHOD" "$version" "$src_dir" "${POSTGIS_GIT_REPO:-$HOME/git/postgis}" \
 			"${POSTGIS_GIT_UPSTREAM:-https://github.com/postgis/postgis.git}"
 		;;
-	*) fail "Unknown POSTGIS_SOURCE_METHOD '$POSTGIS_SOURCE_METHOD'. Use tarball, worktree or clone." ;;
 esac
 report_source "$src_dir"
 echo "--- Configuring PostGIS $version ---"

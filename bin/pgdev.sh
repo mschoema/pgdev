@@ -47,6 +47,14 @@ msg_error() {
 		printf '[ERROR] %s\n' "$1" >&2
 	fi
 }
+# Usage: msg_warning "This is a warning."
+msg_warning() {
+	if [ -t 2 ] && [ -z "${NO_COLOR-}" ]; then
+		printf '\033[0;33m[WARNING]\033[0m %s\n' "$1" >&2
+	else
+		printf '[WARNING] %s\n' "$1" >&2
+	fi
+}
 # Prints an error message and ends the command.
 die() {
 	msg_error "$1"
@@ -281,6 +289,64 @@ env_file_variables() {
 	sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' "$1" 2> /dev/null || true
 }
 
+# Prints what pgdev.env gives, without the environment of the caller, as
+# NAME=value lines.
+env_file_values() {
+	[ -f "$1" ] || return 0
+	# shellcheck disable=SC2016,SC2046
+	env -i HOME="$HOME" PATH="$PATH" bash -c \
+		'set -a; . "$1"; shift; for v; do printf "%s=%s\n" "$v" "${!v-}"; done' _ "$1" $(env_file_variables "$1")
+}
+
+# Prints the name in the list that is most like the given one, if any is close:
+# the fewest letters to add, remove or change.
+# Usage: similar_name <name> <list of names, one on each line>
+similar_name() {
+	awk -v a="$1" '
+		function min(x, y) {return x < y ? x : y}
+		{
+			n = length(a); m = length($0)
+			for (j = 0; j <= m; j++) d[0, j] = j
+			for (i = 1; i <= n; i++) {
+				d[i, 0] = i
+				for (j = 1; j <= m; j++)
+					d[i, j] = min(min(d[i-1, j], d[i, j-1]) + 1, d[i-1, j-1] + (substr(a, i, 1) != substr($0, j, 1)))
+			}
+			if (best == "" || d[n, m] < distance) {best = $0; distance = d[n, m]}
+		}
+		END {if (best != "" && distance <= 4) print best}' <<< "$2"
+}
+
+# Warns about what looks like a setting, in the environment or in pgdev.env, but
+# is none or does nothing in this instance.
+# Usage: warn_unused_settings <instance_name> <names in the environment>
+WARNED=no
+warn_unused_settings() {
+	[ "$WARNED" = no ] || return 0
+	WARNED=yes
+	local env_file="$INSTANCES_DIR/$1/pgdev.env" used all prefixes name file similar
+	used=$(instance_settings "$1")
+	# shellcheck disable=SC2046
+	all=$({ echo "$used"; blueprint_variables "$CORE_DIR"/blueprints/*.sh "$PGDEV_ROOT"/blueprints/*.sh; } | sed '/^$/d' | sort -u)
+	# Those of a component start with the same word: PG_, POSTGIS_, ...
+	prefixes=$(sed -n 's/_.*/_/p' <<< "$all" | sort -u | paste -sd '|' -)
+	[ -n "$prefixes" ] || return 0
+	for name in $({ echo "$2"; env_file_variables "$env_file"; } | grep -E "^($prefixes)" | sort -u); do
+		if grep -qxF -e "$name" <<< "$used"; then continue; fi
+		# Variables of PostgreSQL and of the tests of MobilityDB
+		case "$name" in PG_CONFIG|PG_COLOR*|PG_TEST_*|PG_REGRESS*|MOBILITYDB_TESTS|MOBILITYDB_SOURCE_DIR) continue ;; esac
+		# A script can also read a variable that has no default
+		file=$(instance_scripts "$1" | while IFS= read -r file; do grep -lw -e "$name" "$file" || true; done)
+		[ -z "$file" ] || continue
+		if grep -qxF -e "$name" <<< "$all"; then
+			msg_warning "$name does nothing here: no component of '$1' uses it."
+		else
+			similar=$(similar_name "$name" "$all")
+			msg_warning "$name is not a setting.${similar:+ Is it $similar?} See 'pgdev settings $1'."
+		fi
+	done
+}
+
 # Prints a line for pgdev.env. The value is quoted, whatever is in it.
 env_file_line() {
 	local value=$2 c
@@ -298,12 +364,11 @@ env_file_line() {
 CHANGED_VARIABLES=""
 load_build_settings() {
 	local instance_dir=$1 save=${2:-save}
-	local env_file="$instance_dir/pgdev.env" line name defaults known
+	local env_file="$instance_dir/pgdev.env" line name defaults known given
 	local new_file="$env_file.$$"
 	[ -f "$env_file" ] || touch "$env_file"
-	# shellcheck disable=SC2016
-	defaults=$(env -i HOME="$HOME" PATH="$PATH" bash -c \
-		'set -a; . "$1"; shift; for v; do printf "%s=%s\n" "$v" "${!v-}"; done' _ "$env_file" $(env_file_variables "$env_file"))
+	defaults=$(env_file_values "$env_file")
+	given=$(compgen -e)
 	set -a
 	# shellcheck disable=SC1090
 	. "$env_file"
@@ -311,6 +376,7 @@ load_build_settings() {
 
 	CHANGED_VARIABLES=""
 	[ "$save" = save ] || return 0
+	warn_unused_settings "$(basename "$instance_dir")" "$given"
 	known=" $(env_file_variables "$env_file" | tr '\n' ' ')"
 	while IFS= read -r line || [ -n "$line" ]; do
 		name=${line%%=*}
@@ -1259,10 +1325,7 @@ cmd_info() {
 
 	# The settings, with their values as a build would see them now
 	local name separator="" values
-	# shellcheck disable=SC2016
-	values=$(env -i HOME="$HOME" PATH="$PATH" bash -c \
-		'[ ! -f "$1" ] || { set -a; . "$1"; }; shift; for v; do printf "%s=%s\n" "$v" "${!v-}"; done' _ \
-		"$instance_dir/pgdev.env" $(env_file_variables "$instance_dir/pgdev.env"))
+	values=$(env_file_values "$instance_dir/pgdev.env")
 	while IFS= read -r arg; do
 		[ -n "$arg" ] || continue
 		if [ "$json" = yes ]; then
@@ -1465,6 +1528,80 @@ cmd_components() {
 	fi
 }
 
+# Lists the settings of an instance or a template: the value, or in parentheses
+# the default of the script, and what the comment of the script says of it.
+cmd_settings() {
+	local name="" component="" template=no arg
+	for arg in "$@"; do
+		case "$arg" in
+			--template) template=yes ;;
+			-*) die "$(command_usage settings)" ;;
+			*)
+				if [ -z "$name" ]; then
+					name=$arg
+				elif [ -z "$component" ]; then
+					component=$arg
+				else
+					die "$(command_usage settings)"
+				fi
+				;;
+		esac
+	done
+	[ -n "$name" ] || die "$(command_usage settings)"
+	if [ "$template" = yes ]; then
+		# A template has the same files as an instance
+		if [ -d "$PGDEV_ROOT/templates/$name" ]; then
+			INSTANCES_DIR="$PGDEV_ROOT/templates"
+		elif [ -d "$CORE_DIR/templates/$name" ]; then
+			INSTANCES_DIR="$CORE_DIR/templates"
+		else
+			die "Template '$name' not found. There are: $(list_templates)"
+		fi
+	else
+		check_instance_exists "$name"
+	fi
+	local components values script step setting value default about listed
+	components=$(list_components "$name")
+	[ -z "$component" ] || components=$(find_component "$name" "$component")
+	values=$(env_file_values "$INSTANCES_DIR/$name/pgdev.env")
+
+	for component in $components; do
+		echo "$component"
+		listed=" "
+		for step in configure build; do
+			script=$(component_script "$name" "$component" "$step")
+			[ -n "$script" ] || continue
+			# In the order of the comment, which often explains one after the other
+			for setting in $(awk '/^[^#]/ {exit} $2 ~ /^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/ {print $2}' "$script") $(blueprint_variables "$script"); do
+				[[ "$listed" != *" $setting "* ]] || continue
+				listed="$listed$setting "
+				value=$(sed -n "s/^$setting=//p" <<< "$values" | head -n 1)
+				if [ -z "$value" ]; then
+					default=$(grep -oE "\\\$\\{$setting:?-[^}]*" "$script" | head -n 1 | sed -E 's/^[^-]*-//')
+					# One that the script works out has a $ in it
+					case "$default" in
+						"\$HOME"*) value="(~${default#\$HOME})" ;;
+						""|*\$*) value=- ;;
+						*) value="($default)" ;;
+					esac
+				fi
+				about=$(awk -v s="$setting" '
+					/^[^#]/ {exit}
+					$1 == "#" && $2 == s {on = 1; $1 = $2 = ""; text = $0; next}
+					on && /^#      / {$1 = ""; text = text $0; next}
+					on {exit}
+					END {sub(/^ +/, "", text); gsub(/  +/, " ", text); print text}' "$script")
+				if [ ${#value} -gt 26 ]; then
+					printf '  %-24s %s\n%s' "$setting" "$value" "${about:+$(printf '  %-24s %-26s %s' "" "" "$about")
+}"
+				else
+					printf '  %-24s %-26s %s\n' "$setting" "$value" "$about"
+				fi
+			done
+		done
+	done | sed 's/ *$//'
+}
+
 # Shows which scripts an instance uses, or changes whether it has its own.
 cmd_scripts() {
 	local instance_name="" name="" step="" change="" arg
@@ -1626,6 +1763,7 @@ command_table() {
 	Shell|default <name>|Makes an instance the one that new shells activate.
 	Build|configure <name> [component...] [options]|Gets the source of components and configures them. All without a component.
 	Build|build <name> [component...] [options]|Compiles and installs components. Configures them first if a setting changed.
+	Build|settings <name> [component]|Lists the build settings with their values. --template <template> for those of a template.
 	Build|scripts <name> [component [step]] [--own/--shared]|Shows which scripts are used. --own copies one to the instance, to change it there.
 	Build|test <name> <component> [--name run] [options] [-- args]|Runs the tests of a component. The results go in test-runs/<run>.
 	EOF
@@ -1651,6 +1789,7 @@ cmd_help() {
 	echo "Build settings are variables, as PG_VERSION, PG_BUILD_TYPE or MOBILITYDB_SRC. They are in pgdev.env"
 	echo "of the instance. One given to new, setup, configure or build is saved there:"
 	echo "  PG_VERSION=17 pgdev create pg17 base"
+	echo "'pgdev settings <name>' lists them."
 	echo ""
 	echo "Where [name] is left out, the active instance is meant${PGDEV_INSTANCE:+: $PGDEV_INSTANCE}."
 	echo "Templates: $(list_templates)"
@@ -1711,7 +1850,7 @@ main() {
 		configure|build)
 			cmd_components "$command" "$@"
 			;;
-		test|scripts|psql|exec|env|logs|conf)
+		test|scripts|settings|psql|exec|env|logs|conf)
 			"cmd_$command" "$@"
 			;;
 

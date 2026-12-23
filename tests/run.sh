@@ -73,7 +73,7 @@ template="$PGDEV_ROOT/templates/pg"
 mkdir "$template"
 cat > "$template/01_pg.configure.sh" <<'EOS'
 #!/bin/bash
-echo "configuring pg"
+echo "configuring pg ${PG_VERSION:-}"
 EOS
 cat > "$template/01_pg.build.sh" <<'EOS'
 #!/bin/bash

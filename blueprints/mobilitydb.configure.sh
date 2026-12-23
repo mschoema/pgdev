@@ -7,6 +7,7 @@
 #   MOBILITYDB_CMAKE_ARGS  more arguments for cmake, such as -DALL=ON
 . "$PGDEV_LIB"
 
+check_choice MOBILITYDB_BUILD_TYPE "${MOBILITYDB_BUILD_TYPE:-Release}" Release Debug RelWithDebInfo MinSizeRel
 get_mobilitydb "${MOBILITYDB_SRC:-}" "${MOBILITYDB_VERSION:-1.3.3}"
 report_source "$mobilitydb_src"
 echo "--- Configuring MobilityDB ($mobilitydb_src, ${MOBILITYDB_BUILD_TYPE:-Release}) ---"

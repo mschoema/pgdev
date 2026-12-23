@@ -3,7 +3,9 @@
 # than that of the system. Built by the script that the CI of MobilityDB uses.
 # It has a prefix of its own: MobilityDB puts the parent of the directory with
 # the H3 headers on its include path, and in that of PostgreSQL there is the
-# pgtypes.h of ecpg, which hides the one of MobilityDB.
+# pgtypes.h of ecpg, which hides the one of MobilityDB. Settings:
+#   MOBILITYDB_SRC      the source of MobilityDB, which says the release
+#   MOBILITYDB_VERSION  or else the release of MobilityDB
 . "$PGDEV_LIB"
 
 get_mobilitydb "${MOBILITYDB_SRC:-}" "${MOBILITYDB_VERSION:-1.3.3}"

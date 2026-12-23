@@ -77,6 +77,11 @@ pgdev scripts pg18                            # which scripts does it use?
 pgdev scripts pg18 postgres --shared          # back to the shared ones
 ```
 
+`pgdev settings pg18` lists the settings of an instance with their values, and
+`pgdev settings --template mobilitydb` those of a template. pgdev warns when a
+variable looks like a setting but is none, as `PG_BUILD_TPYE`, or when no
+component of the instance uses it.
+
 A blueprint in `~/pgdev/blueprints/` goes before the one of the tool with the
 same name.
 
@@ -195,6 +200,7 @@ eval "$(pgdev env pg18)"
 
   * **`pgdev configure <name> [component...]`**: Gets the source of components and configures them.
   * **`pgdev build <name> [component...]`**: Compiles and installs components.
+  * **`pgdev settings <name> [component]`**: Lists the build settings, their values and what they are for. `--template <template>` for those of a template.
   * **`pgdev scripts <name> [component [step]] [--own|--shared]`**: Shows which scripts an instance uses. `--own` gives it a copy of one to change, `--shared` goes back, and keeps the changed one as `.old`.
   * **`pgdev test <name> <component> [--name run] [-- args]`**: Runs the tests of a component. The arguments are those of its test script, e.g. `pgdev test pg18 postgres -- check-world`.
 
@@ -309,8 +315,8 @@ branch are automatically cleaned up.
 ### Environment Variables
 
 Settings can be given on the command line, or edited in the `pgdev.env` of an
-instance. These are for PostgreSQL; the scripts in `blueprints/` list those of
-the other components.
+instance. These are for PostgreSQL; `pgdev settings` lists those of the other
+components.
 
 | Variable | Default | Description |
 |---|---|---|

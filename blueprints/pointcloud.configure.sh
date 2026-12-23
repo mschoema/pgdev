@@ -1,8 +1,9 @@
 #!/bin/bash
 # pgPointCloud, the extension pointcloud that the point cloud types of MobilityDB
 # require, from the copy in the source of MobilityDB. Settings:
-#   MOBILITYDB_SRC     the source of MobilityDB
-#   POINTCLOUD_CFLAGS  the compiler flags
+#   MOBILITYDB_SRC      the source of MobilityDB
+#   MOBILITYDB_VERSION  or else the release of MobilityDB
+#   POINTCLOUD_CFLAGS   the compiler flags
 . "$PGDEV_LIB"
 
 get_mobilitydb "${MOBILITYDB_SRC:-}" "${MOBILITYDB_VERSION:-1.3.3}"

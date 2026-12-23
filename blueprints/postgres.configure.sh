@@ -15,6 +15,11 @@
 
 src_dir="$PGDEV_SRC_DIR/postgresql"
 build_type="${PG_BUILD_TYPE:-release}"
+check_choice PG_SOURCE_METHOD "${PG_SOURCE_METHOD:-tarball}" tarball worktree clone
+check_choice PG_BUILD_SYSTEM "${PG_BUILD_SYSTEM:-autotools}" autotools meson
+check_choice PG_BUILD_TYPE "$build_type" release debug
+check_choice PG_WITH_OPENSSL "${PG_WITH_OPENSSL:-no}" yes no
+check_choice PG_ENABLE_TAP_TESTS "${PG_ENABLE_TAP_TESTS:-no}" yes no
 
 # --- 1. Source ---
 case "${PG_SOURCE_METHOD:-tarball}" in
@@ -37,7 +42,6 @@ case "${PG_SOURCE_METHOD:-tarball}" in
 		get_git "$PG_SOURCE_METHOD" "$version" "$src_dir" "${PG_GIT_REPO:-$HOME/git/postgres}" \
 			"${PG_GIT_UPSTREAM:-https://git.postgresql.org/git/postgresql.git}"
 		;;
-	*) fail "Unknown PG_SOURCE_METHOD '$PG_SOURCE_METHOD'. Use tarball, worktree or clone." ;;
 esac
 report_source "$src_dir"
 echo "--- Configuring PostgreSQL $version (${PG_BUILD_SYSTEM:-autotools}, $build_type) ---"
@@ -87,5 +91,4 @@ case "${PG_BUILD_SYSTEM:-autotools}" in
 		[ ! -f build/build.ninja ] || args+=(--reconfigure)
 		meson setup build "${args[@]}" ${more_args[@]+"${more_args[@]}"}
 		;;
-	*) fail "Unknown PG_BUILD_SYSTEM '$PG_BUILD_SYSTEM'. Use autotools or meson." ;;
 esac

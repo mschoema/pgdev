@@ -19,6 +19,18 @@ fail() {
 	exit 1
 }
 
+# Ends the script if the value of a setting is not one of the choices: with
+# PG_WITH_OPENSSL=true, a test for yes would just leave OpenSSL out.
+# Usage: check_choice <NAME> <value> <choice>...
+check_choice() {
+	local name=$1 value=$2 choice
+	shift 2
+	for choice in "$@"; do
+		[ "$value" != "$choice" ] || return 0
+	done
+	fail "$name is '$value'. It can be: $*"
+}
+
 # Tells pgdev where the source of the component is, for 'pgdev info'.
 report_source() {
 	if [ -n "${PGDEV_REPORT-}" ]; then echo "source=$1" >> "$PGDEV_REPORT"; fi
