@@ -1,8 +1,9 @@
 #!/bin/bash
-# Tests of pgdev. Usage: tests/run.sh
+# Tests of pgdev. Usage: tests/run.sh [name...]
 #
-# They run in a temporary root with components that are quick to "build", so
-# they take seconds and touch nothing in ~/pgdev. The tests of a server copy an
+# Every tests/<name>.test.sh runs at the same time, in a temporary root of its own
+# with components that are quick to "build": it takes seconds and touches nothing
+# in ~/pgdev. The tests of a server copy an
 # installed PostgreSQL: PGDEV_TEST_PG, or else the first instance that has one.
 
 set -u
@@ -17,6 +18,23 @@ if ! "${PGDEV_TEST_PG-}/bin/postgres" --version > /dev/null 2>&1; then
 	exit 1
 fi
 export PGDEV_TEST_PG
+
+if [ "${1-}" != "--one" ]; then
+	# The runner: starts one process for each file and shows their output in turn
+	[ $# -gt 0 ] || set -- $(cd "$repo/tests" && ls *.test.sh | sed 's/\.test\.sh$//')
+	out=$(mktemp -d); pids=(); port=6100; status=0
+	for t in "$@"; do
+		PGDEV_FIRST_PORT=$port bash "$0" --one "$t" > "$out/$t" 2>&1 & pids+=($!)
+		port=$((port + 50))
+	done
+	for t in "$@"; do
+		wait "${pids[0]}" || status=1
+		pids=("${pids[@]:1}")
+		cat "$out/$t"
+	done
+	rm -r "$out"
+	exit $status
+fi
 
 # On disk, next to where instances are: a copy costs no space on btrfs or xfs
 root=$(mktemp -d "${PGDEV_TEST_DIR:-/var/tmp}/pgdev-test.XXXXXX")
@@ -65,9 +83,6 @@ cp -a --reflink=auto "$PGDEV_TEST_PG" "$PGDEV_INSTALL_DIR"
 EOS
 echo 'PG_VERSION="${PG_VERSION:-18.1}"' > "$template/pgdev.env"
 
-for t in "$repo"/tests/*.test.sh; do
-	echo "== $(basename "$t" .test.sh)"
-	. "$t"
-done
-echo "$passed passed, $failed failed"
+. "$repo/tests/$2.test.sh"
+echo "$2: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

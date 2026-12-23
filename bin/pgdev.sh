@@ -110,10 +110,10 @@ port_is_busy() {
 	[ -S "/tmp/.s.PGSQL.$1" ] || (exec 3<> "/dev/tcp/127.0.0.1/$1") 2> /dev/null
 }
 
-# Finds the next available TCP port, starting from 5432: one that no instance
-# has, running or not, and that no other server uses now.
+# Finds the next available TCP port, starting from 5432 (or PGDEV_FIRST_PORT):
+# one that no instance has, running or not, and that no other server uses now.
 find_available_port() {
-	local used_ports port=5432
+	local used_ports port=${PGDEV_FIRST_PORT:-5432}
 	used_ports=$(cat "$INSTANCES_DIR"/*/pgdev.conf 2> /dev/null | sed -n 's/^port=//p' || true)
 	while echo "$used_ports" | grep -q -x "$port" || port_is_busy "$port"; do
 		port=$((port + 1))
@@ -155,27 +155,49 @@ is_running() {
 		"$instance_dir/install/bin/pg_ctl" -D "$instance_dir/data" status &> /dev/null
 }
 
+# The settings of a server that pgdev or the user gives it are in server.conf in
+# the instance directory, which postgresql.conf includes at its end. They stay
+# when the cluster is made again, and postgresql.conf stays as initdb wrote it.
+# Usage: set_server_setting <instance_name> <name> <value>
+set_server_setting() {
+	local instance_dir="$INSTANCES_DIR/$1" name=$2 value=$3
+	local file="$instance_dir/server.conf" quote="'"
+	{
+		grep -v "^$name = " "$file" 2> /dev/null || true
+		echo "$name = '${value//$quote/$quote$quote}'"
+	} > "$file.new"
+	mv "$file.new" "$file"
+}
+
+include_server_conf() {
+	local postgresql_conf="$INSTANCES_DIR/$1/data/postgresql.conf"
+	if ! grep -q "^include_if_exists = '../server.conf'" "$postgresql_conf"; then
+		printf '\n%s\n%s\n' "# The settings of 'pgdev conf', which go before those above" \
+			"include_if_exists = '../server.conf'" >> "$postgresql_conf"
+	fi
+}
+
 # Creates the cluster of an instance that has its port: initdb, then the
 # settings pgdev is responsible for.
 # Usage: create_cluster <instance_name> [initdb args]
 create_cluster() {
-	local instance_dir="$INSTANCES_DIR/$1" port
+	local instance_name=$1 port
+	local instance_dir="$INSTANCES_DIR/$1"
 	port=$(get_instance_config "$1" port)
 	shift
 
 	msg_info "Initializing database cluster..."
 	"$instance_dir/install/bin/initdb" -D "$instance_dir/data" --no-locale -E UTF8 "$@"
-
-	local postgresql_conf="$instance_dir/data/postgresql.conf"
-	echo "port = $port" >> "$postgresql_conf"
+	set_server_setting "$instance_name" port "$port"
 
 	# The libraries that components need preloaded, each once
 	local preload_libs
 	preload_libs=$(sed -n 's/^requires_preload=//p' "$instance_dir/pgdev.manifest" 2> /dev/null | awk '!seen[$0]++' | paste -sd, - || true)
-	if [ -n "$preload_libs" ]; then
+	if [ -n "$preload_libs" ] && ! grep -q '^shared_preload_libraries = ' "$instance_dir/server.conf"; then
 		msg_info "Configuring shared_preload_libraries: $preload_libs"
-		echo "shared_preload_libraries = '$preload_libs'" >> "$postgresql_conf"
+		set_server_setting "$instance_name" shared_preload_libraries "$preload_libs"
 	fi
+	include_server_conf "$instance_name"
 }
 
 # Quotes initdb arguments for pgdev.conf, so that 'eval' gives them back.
@@ -399,7 +421,7 @@ cmd_reinit() {
 	# The port stays the same, the version may have changed.
 	write_instance_config "$instance_dir" "$port" "$initdb_args"
 	eval "create_cluster \"\$instance_name\" $initdb_args"
-	cmd_ctl start "$instance_name"
+	start_instance "$instance_name"
 }
 
 cmd_create() {
@@ -428,17 +450,14 @@ cmd_create() {
 	cmd_init "$instance_name" -- "${extra_initdb_args[@]}"
 
 	# --- 3. Start the Server ---
-	cmd_ctl start "$instance_name"
-
-	local port=$(get_instance_config "$instance_name" "port")
-	msg_info "Instance '$instance_name' created and running on port $port."
+	start_instance "$instance_name"
 }
 
 # Stops the server of an instance if it runs.
 stop_instance() {
 	if is_running "$1"; then
 		msg_info "Stopping instance '$1'..."
-		"$INSTANCES_DIR/$1/install/bin/pg_ctl" -D "$INSTANCES_DIR/$1/data" stop
+		"$INSTANCES_DIR/$1/install/bin/pg_ctl" -s -m fast -D "$INSTANCES_DIR/$1/data" stop
 	fi
 }
 
@@ -510,65 +529,215 @@ delete_instance() {
 }
 
 cmd_ctl() {
-	if [ $# -eq 0 ]; then
-		msg_error "Usage: pgdev <start|stop|restart|status> [instance_name]"
-		return 1
-	fi
 	local action=$1
 	shift
-
-	local instance_name=$(get_instance_name "${1-}") || return 1
-	local pg_ctl="$INSTANCES_DIR/$instance_name/install/bin/pg_ctl"
-	local data_dir="$INSTANCES_DIR/$instance_name/data"
+	local instance_name port
+	instance_name=$(get_instance_name "${1-}")
+	port=$(get_instance_config "$instance_name" port)
 
 	case "$action" in
 		status)
-			if "$pg_ctl" -D "$data_dir" status &>/dev/null; then
-				local pid_file="$data_dir/postmaster.pid"
-				local pid=$(head -n 1 "$pid_file")
-				local port=$(get_instance_config "$instance_name" "port")
+			if is_running "$instance_name"; then
+				local pid
+				pid=$(head -n 1 "$INSTANCES_DIR/$instance_name/data/postmaster.pid")
 				msg_info "Instance '$instance_name' is RUNNING on port $port (PID: $pid)."
 			else
 				msg_info "Instance '$instance_name' is STOPPED."
 			fi
 			;;
-
 		start)
-			if "$pg_ctl" -D "$data_dir" status &>/dev/null; then
-				msg_info "Instance '$instance_name' is already running."
-				return 0
+			if is_running "$instance_name"; then
+				msg_info "Instance '$instance_name' is already running on port $port."
+			else
+				start_instance "$instance_name"
 			fi
-
-			local port=$(get_instance_config "$instance_name" "port")
-			local log_file="$INSTANCES_DIR/$instance_name/postgresql.log"
-
-			msg_info "Starting instance '$instance_name' on port $port..."
-			"$pg_ctl" -D "$data_dir" -l "$log_file" start
 			;;
-
 		stop)
-			if ! "$pg_ctl" -D "$data_dir" status &>/dev/null; then
+			if is_running "$instance_name"; then
+				stop_instance "$instance_name"
+			else
 				msg_info "Instance '$instance_name' is not running."
-				return 0
 			fi
-
-			msg_info "Stopping instance '$instance_name'..."
-			"$pg_ctl" -D "$data_dir" stop
 			;;
-
 		restart)
-			local port=$(get_instance_config "$instance_name" "port")
-			local log_file="$INSTANCES_DIR/$instance_name/postgresql.log"
-
-			msg_info "Restarting instance '$instance_name' on port $port..."
-			"$pg_ctl" -D "$data_dir" -l "$log_file" restart
-			;;
-
-		*)
-			msg_error "Internal error: Unknown ctl action '$action'"
-			return 1
+			stop_instance "$instance_name"
+			start_instance "$instance_name"
 			;;
 	esac
+}
+
+# Starts the server of an instance. If it fails, shows what it wrote to its log.
+start_instance() {
+	local instance_dir="$INSTANCES_DIR/$1" port log_size
+	check_postgres_works "$1"
+	port=$(get_instance_config "$1" port)
+	if port_is_busy "$port"; then
+		die "Port $port of '$1' is used by another server. Stop that one, or run 'pgdev conf $1 port=<port>'."
+	fi
+	touch "$instance_dir/postgresql.log"
+	log_size=$(wc -c < "$instance_dir/postgresql.log")
+	if ! "$instance_dir/install/bin/pg_ctl" -s -w -D "$instance_dir/data" -l "$instance_dir/postgresql.log" start; then
+		tail -c +$((log_size + 1)) "$instance_dir/postgresql.log" | tail -n 15 >&2
+		die "Instance '$1' did not start. Its log: $instance_dir/postgresql.log"
+	fi
+	msg_info "Instance '$1' runs on port $port."
+}
+
+# Prints the variables that make programs use an instance, as NAME=value lines.
+# PGHOST is there because a libpq of the system looks for its socket elsewhere.
+instance_variables() {
+	local instance_dir="$INSTANCES_DIR/$1" port
+	port=$(get_instance_config "$1" port)
+	printf '%s\n' "PGDEV_INSTANCE=$1" "PGDATA=$instance_dir/data" "PGPORT=$port" \
+		"PGHOST=localhost" "PG_CONFIG=$instance_dir/install/bin/pg_config"
+}
+
+# Makes this process use an instance.
+use_instance() {
+	local variables line
+	variables=$(instance_variables "$1")
+	unset PGHOSTADDR PGSERVICE
+	while IFS= read -r line; do
+		export "${line?}"
+	done <<< "$variables"
+	export PGDATABASE="${PGDATABASE:-postgres}"
+	export PATH="$INSTANCES_DIR/$1/install/bin:$PATH"
+}
+
+cmd_env() {
+	local shell=sh instance_name variables line
+	if [ "${1-}" = "--fish" ]; then
+		shell=fish
+		shift
+	fi
+	instance_name=$(get_instance_name "${1-}")
+	variables=$(instance_variables "$instance_name")
+	while IFS= read -r line; do
+		if [ "$shell" = fish ]; then
+			printf "set -gx %s '%s'\n" "${line%%=*}" "${line#*=}"
+		else
+			printf "export %s=%q\n" "${line%%=*}" "${line#*=}"
+		fi
+	done <<< "$variables"
+	if [ "$shell" = fish ]; then
+		printf "fish_add_path -gP '%s'\n" "$INSTANCES_DIR/$instance_name/install/bin"
+	else
+		printf 'export PATH=%q:"$PATH"\n' "$INSTANCES_DIR/$instance_name/install/bin"
+	fi
+}
+
+cmd_exec() {
+	[ $# -ge 2 ] || die "$(command_usage exec)"
+	local instance_name=$1
+	shift
+	[ "$1" != "--" ] || shift
+	check_instance_exists "$instance_name"
+	use_instance "$instance_name"
+	exec "$@"
+}
+
+cmd_psql() {
+	local instance_name=""
+	case "${1-}" in
+		""|-*) ;;
+		*)
+			instance_name=$1
+			shift
+			;;
+	esac
+	instance_name=$(get_instance_name "$instance_name")
+	check_postgres_works "$instance_name"
+	if ! is_running "$instance_name"; then
+		die "Instance '$instance_name' is not running. Start it with 'pgdev start $instance_name'."
+	fi
+	[ "${1-}" != "--" ] || shift
+	use_instance "$instance_name"
+	exec "$INSTANCES_DIR/$instance_name/install/bin/psql" "$@"
+}
+
+cmd_logs() {
+	local instance_name="" lines=50 follow=no
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			-f|--follow) follow=yes ;;
+			-n)
+				[[ "${2-}" =~ ^[0-9]+$ ]] || die "$(command_usage logs)"
+				lines=$2
+				shift
+				;;
+			-*) die "$(command_usage logs)" ;;
+			*) instance_name=$1 ;;
+		esac
+		shift
+	done
+	instance_name=$(get_instance_name "$instance_name")
+	local log_file="$INSTANCES_DIR/$instance_name/postgresql.log"
+	[ -f "$log_file" ] || die "Instance '$instance_name' has no log yet: it was never started."
+	if [ "$follow" = yes ]; then
+		exec tail -n "$lines" -f "$log_file"
+	fi
+	tail -n "$lines" "$log_file"
+}
+
+cmd_conf() {
+	local instance_name="" setting name
+	case "${1-}" in
+		""|*=*) ;;
+		*)
+			instance_name=$1
+			shift
+			;;
+	esac
+	instance_name=$(get_instance_name "$instance_name")
+	local instance_dir="$INSTANCES_DIR/$instance_name"
+	if [ ! -f "$instance_dir/data/postgresql.conf" ]; then
+		die "Instance '$instance_name' has no cluster yet. Create it with 'pgdev init $instance_name'."
+	fi
+
+	if [ $# -eq 0 ]; then
+		if [ -t 1 ]; then
+			exec ${EDITOR:-vi} "$instance_dir/data/postgresql.conf"
+		fi
+		# Without a terminal an editor is of no use
+		msg_info "Settings in $instance_dir/server.conf, over those of data/postgresql.conf:"
+		cat "$instance_dir/server.conf" 2> /dev/null || true
+		return 0
+	fi
+
+	for setting in "$@"; do
+		name=${setting%%=*}
+		if [ "$name" = "$setting" ]; then
+			# What a running server uses, or else what it would start with
+			if is_running "$instance_name"; then
+				(cmd_exec "$instance_name" psql -XAtq -v ON_ERROR_STOP=1 -c "SHOW $name")
+			else
+				"$instance_dir/install/bin/postgres" -C "$name" -D "$instance_dir/data"
+			fi
+			continue
+		fi
+		[[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_.]*$ ]] || die "'$name' is not the name of a setting."
+		set_server_setting "$instance_name" "$name" "${setting#*=}"
+		if [ "$name" = port ]; then
+			sed "s/^port=.*/port=${setting#*=}/" "$instance_dir/pgdev.conf" > "$instance_dir/pgdev.conf.new"
+			mv "$instance_dir/pgdev.conf.new" "$instance_dir/pgdev.conf"
+		fi
+	done
+	case "$*" in
+		*=*) ;;
+		*) return 0 ;;
+	esac
+	include_server_conf "$instance_name"
+
+	# The server reads its files with -C as it does at start: a mistake shows now
+	if ! "$instance_dir/install/bin/postgres" -C port -D "$instance_dir/data" > /dev/null; then
+		die "The server will not start with this. Correct $instance_dir/server.conf."
+	fi
+	if is_running "$instance_name"; then
+		"$instance_dir/install/bin/pg_ctl" -s -D "$instance_dir/data" reload
+		msg_info "Saved and reloaded. Some settings, such as shared_buffers, need 'pgdev restart $instance_name'."
+	else
+		msg_info "Saved in $instance_dir/server.conf."
+	fi
 }
 
 cmd_list() {
@@ -695,49 +864,49 @@ cmd_run_component_script() {
 	bash "$instance_dir/$component_script"
 }
 
+# The commands, as "group|command and arguments|description". Both 'pgdev help'
+# and 'pgdev <command> --help' come from here.
+command_table() {
+	cat <<-'EOF'
+	Create|create <name> <template> [-- initdb args]|Everything at once: new, setup, init and start.
+	Create|new <name> <template>|Makes the directory of an instance from a template.
+	Create|setup <name>|Configures and builds all components.
+	Create|init <name> [-- initdb args]|Creates the cluster and chooses a port.
+	Create|reinit [name] [-- initdb args]|Wipes the cluster and creates it again: same port, settings and initdb args.
+	Create|delete [--force] <name>...|Stops and removes instances. Refuses if a source tree has unsaved work.
+	Use|list|Lists the instances with their status, port and version.
+	Use|start [name]|Starts the server.
+	Use|stop [name]|Stops the server.
+	Use|restart [name]|Restarts the server.
+	Use|status [name]|Says if the server runs.
+	Use|psql [name] [psql args]|Runs the psql of the instance, on the database postgres unless one is given.
+	Use|exec <name> <command> [args]|Runs a command with the PATH, PGPORT and so on of an instance.
+	Use|logs [name] [-n lines] [-f]|Shows the end of the server log. -f follows it.
+	Use|conf [name] [setting[=value]...]|Shows or changes server settings. Without any, opens postgresql.conf in $EDITOR.
+	Shell|switch <name/default/off>|Activates an instance in the current shell (fish plugin).
+	Shell|env [--fish] [name]|Prints what activates an instance: eval "$(pgdev env <name>)"
+	Shell|default <name>|Makes an instance the one that new shells activate.
+	Build|configure <name> <component>|Configures one component.
+	Build|build <name> <component>|Compiles and installs one component.
+	Build|test <name> <component>|Runs the tests of one component.
+	EOF
+}
+
+command_usage() {
+	command_table | awk -F'|' -v c="$1" '{split($2, w, " ")} w[1] == c {print "Usage: pgdev " $2 "\n" $3}'
+}
+
 cmd_help() {
-    # Main header and usage
-	echo "pgdev - PostgreSQL Development Environment Manager"
+	echo "pgdev - PostgreSQL development environments, built from source"
 	echo ""
-	echo "A tool for creating, managing, and switching between isolated PostgreSQL"
-	echo "development environments built from source."
+	echo "Usage: pgdev <command> [arguments]"
+	command_table | awk -F'|' '
+		$1 != group {group = $1; print "\n" group ":"}
+		{printf "  %-42s %s\n", $2, $3}'
 	echo ""
-	echo "Usage: pgdev <command> [options]"
-	echo ""
-
-    # Using printf for aligned columns. The format string "%-46s %s\n" creates
-    # a left-aligned column of 46 characters for the command, followed by the description.
-
-	echo "Instance Creation & Setup:"
-	printf "  %-46s %s\n" "create <name> <template_name> [-- initdb args]" "All-in-one: scaffolds, builds, and starts an instance."
-	printf "  %-46s %s\n" "new <name> <template_name>" "Scaffolds a new instance directory from a template."
-	printf "  %-46s %s\n" "setup <name>" "Runs configure and build for a scaffolded instance."
-	printf "  %-46s %s\n" "init <name> [-- initdb args]" "Initializes and configures the cluster for a new instance."
-	printf "  %-46s %s\n" "reinit [name] [-- initdb args]" "Wipes and re-initdb's an instance, keeping its port and initdb args."
-	printf "  %-46s %s\n" "delete [--force] <name>..." "Stops and completely removes instances. Refuses to lose unsaved work."
-	echo ""
-
-	echo "Daily Management:"
-	printf "  %-46s %s\n" "list" "Lists all instances, their status, port, and PostgreSQL version."
-	printf "  %-46s %s\n" "start [name]" "Starts an instance. Uses active one if name is omitted."
-	printf "  %-46s %s\n" "stop [name]" "Stops a running instance."
-	printf "  %-46s %s\n" "restart [name]" "Restarts an instance."
-	printf "  %-46s %s\n" "status [name]" "Checks the status of an instance."
-	echo ""
-
-	echo "Shell Environment:"
-	printf "  %-46s %s\n" "switch <name|default|off>" "Activates an instance for the current shell session."
-	printf "  %-46s %s\n" "default <name>" "Sets an instance as the default for all new shells."
-	echo ""
-
-	echo "Development & Interaction:"
-	printf "  %-46s %s\n" "configures <name> <component>" "(Re-)configures a single component within an instance."
-	printf "  %-46s %s\n" "build <name> <component>" "(Re-)compiles a single component within an instance."
-	printf "  %-46s %s\n" "test <name> <component>" "Runs the test suite for a single component."
-	printf "  %-46s %s\n" "psql [name]" "Connects to the instance using psql."
-	printf "  %-46s %s\n" "logs [name]" "Tails the main log file for the instance."
-	printf "  %-46s %s\n" "conf [name]" "Opens postgresql.conf for the instance using ${EDITOR:-vi}."
-	echo ""
+	echo "Where [name] is left out, the active instance is meant${PGDEV_INSTANCE:+: $PGDEV_INSTANCE}."
+	echo "Templates: $(ls "$CORE_DIR/templates" 2> /dev/null | tr '\n' ' ')"
+	echo "Instances are in $INSTANCES_DIR."
 }
 
 # --- Main Dispatcher ---
@@ -749,8 +918,22 @@ main() {
 	fi
 
 	# Get the command and shift the arguments.
-	local command="$1"
+	local command="$1" arg
 	shift
+
+	# 'pgdev <command> --help', unless it is an argument for another program
+	for arg in "$@"; do
+		case "$arg" in
+			--) break ;;
+			-h|--help)
+				command_usage "$command"
+				return 0
+				;;
+		esac
+		case "$command" in
+			exec|psql) break ;;
+		esac
+	done
 
 	# This case statement is the core router.
 	# It calls the appropriate function based on the command.
@@ -777,7 +960,7 @@ main() {
 		configure|build|test)
 			cmd_run_component_script "$@"
 			;;
-		psql|logs|conf)
+		psql|exec|env|logs|conf)
 			"cmd_$command" "$@"
 			;;
 
@@ -786,9 +969,7 @@ main() {
 			cmd_help
 			;;
 		*)
-			echo "Error: Unknown command '$command'" >&2
-			cmd_help
-			exit 1
+			die "Unknown command '$command'. See 'pgdev help'."
 			;;
 	esac
 }
