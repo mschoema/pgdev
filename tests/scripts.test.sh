@@ -51,6 +51,13 @@ succeeds "build of an added component" pgdev build i three
 is "build of an added component" "$(built)" "Configuring three,Building three"
 rm "$b"/three.*
 
+# Numbered scripts of an older instance, copied to a new one
+n="$instances/n"; pgdev new n two > /dev/null
+cp "$b/two.build.sh" "$n/01_two.build.sh"; echo 'echo between' > "$n/01b_between.build.sh"; cp "$b/one.build.sh" "$n/02_one.build.sh"
+is "the numbers give the order" "$(pgdev scripts n | awk '$2 == "build" {print $1}' | paste -sd, -)" "two,between,one"
+rm "$n/01_two.build.sh"
+is "the list gives the order" "$(pgdev scripts n | awk '$2 == "build" {print $1}' | paste -sd, -)" "two,one,between"
+
 # An instance of before: numbered scripts, no list
 o="$instances/old"; mkdir -p "$o"; touch "$o/pgdev.env"
 cp "$b/one.configure.sh" "$o/02b_one.configure.sh"; cp "$b/one.build.sh" "$o/02b_one.build.sh"

@@ -444,15 +444,20 @@ component_script() {
 }
 
 # Lists the components of an instance in their order: those of pgdev.components,
-# then those that only have scripts in the instance.
+# then those that only have scripts in the instance. If the instance has numbered
+# scripts for all that is listed, as when those of an older instance are copied
+# to a new one, the numbers give the order.
 list_components() {
-	local dir="$INSTANCES_DIR/$1" file
-	{
-		sed -E 's/#.*//; s/[[:space:]]//g; /^$/d' "$dir/pgdev.components" 2> /dev/null || true
-		for file in "$dir"/*.configure.sh "$dir"/*.build.sh; do
-			if [ -f "$file" ]; then echo "${file##*/}"; fi
-		done | LC_ALL=C sort | sed -E 's/\.(configure|build)\.sh$//; s/^[0-9]+[a-z]?_//'
-	} | awk '!seen[$0]++'
+	local dir="$INSTANCES_DIR/$1" file listed own numbered
+	listed=$(sed -E 's/#.*//; s/[[:space:]]//g; /^$/d' "$dir/pgdev.components" 2> /dev/null || true)
+	own=$(for file in "$dir"/*.configure.sh "$dir"/*.build.sh; do
+		if [ -f "$file" ]; then echo "${file##*/}"; fi
+	done | LC_ALL=C sort | sed -E 's/\.(configure|build)\.sh$//')
+	numbered=$(sed -nE 's/^[0-9]+[a-z]?_//p' <<< "$own")
+	if [ -n "$numbered" ] && [ -z "$(grep -vxF -e "$numbered" <<< "$listed" || true)" ]; then
+		listed=""
+	fi
+	printf '%s\n%s\n' "$listed" "$(sed -E 's/^[0-9]+[a-z]?_//' <<< "$own")" | awk 'NF && !seen[$0]++'
 }
 
 # Finds a component by its name, or by the name of a script of it.
